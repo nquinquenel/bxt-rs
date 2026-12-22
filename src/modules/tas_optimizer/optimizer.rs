@@ -640,31 +640,13 @@ fn mutate_single_frame_bulk<R: Rng>(change_pitch: bool, hltas: &mut HLTAS, rng: 
 
         let other_frame_bulk = hltas.frame_bulks_mut().nth(other_index).unwrap();
 
-        // Can't go below frame count of 1 on the next frame bulk.
-        let max_frame_count_difference = (other_frame_bulk.frame_count.get() - 1)
-            .conv::<i64>()
-            .min(10);
-
-        // Can't go above frame count of u32::MAX on the next frame bulk.
-        let min_frame_count_difference =
-            (other_frame_bulk.frame_count.get().conv::<i64>() - u32::MAX.conv::<i64>()).max(-10);
-
-        let frame_count_difference_range = min_frame_count_difference..=max_frame_count_difference;
-
+        let other_count = i64::from(other_frame_bulk.frame_count.get());
         let frame_bulk = hltas.frame_bulks_mut().nth(index).unwrap();
-        let difference = frame_bulk.frame_count.pipe_ref_mut(|count| {
-            let orig_count = count.get();
-
-            *count = NonZeroU32::new(
-                (count.get().conv::<i64>() + rng.gen_range(frame_count_difference_range))
-                    .clamp(1, u32::MAX.into())
-                    .try_conv()
-                    .unwrap(),
-            )
-            .unwrap();
-
-            orig_count.conv::<i64>() - count.get().conv::<i64>()
-        });
+        let count = i64::from(frame_bulk.frame_count.get());
+        // Sample only legal transfers. Clamping afterwards would bias the endpoints.
+        let delta = rng.gen_range(transfer_range(count, other_count));
+        frame_bulk.frame_count = NonZeroU32::new((count + delta) as u32).unwrap();
+        let difference = -delta;
 
         if difference != 0 {
             mutated_index = mutated_index.min(other_index);
@@ -746,6 +728,21 @@ fn mutate_pitch<R: Rng>(rng: &mut R, frame_bulk: &mut FrameBulk) {
 }
 
 // proptest: after simulating, self.frames.len() = frame count + 1
+
+fn transfer_range(count: i64, other: i64) -> std::ops::RangeInclusive<i64> {
+    let max = i64::from(u32::MAX);
+    (-10).max(1 - count).max(other - max)..=10.min(max - count).min(other - 1)
+}
+
+#[test]
+fn transfer_limits_respect_both_groups() {
+    let max = i64::from(u32::MAX);
+    assert_eq!(transfer_range(11, 11), -10..=10);
+    assert_eq!(transfer_range(1, 1), 0..=0);
+    assert_eq!(transfer_range(max, max), 0..=0);
+    assert_eq!(transfer_range(1, max), 0..=10);
+    assert_eq!(transfer_range(max, 1), -10..=0);
+}
 
 fn mutation_weight(distance: usize) -> f64 {
     1. / (1. + distance as f64)
