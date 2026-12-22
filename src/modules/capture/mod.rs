@@ -66,7 +66,7 @@ mod vulkan;
 #[cfg(unix)]
 pub type ExternalObject = std::os::unix::io::RawFd;
 #[cfg(windows)]
-pub type ExternalObject = *mut std::os::raw::c_void;
+pub type ExternalObject = std::os::windows::io::OwnedHandle;
 
 static BXT_CAP_FPS: CVar = CVar::new(
     b"bxt_cap_fps\0",
