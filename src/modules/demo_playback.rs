@@ -104,10 +104,22 @@ fn demos_in_folder(dir: &Path) -> Result<impl Iterator<Item = PathBuf>, String> 
     let files = dir
         .read_dir()
         .map_err(|_| format!("could not open directory {}", dir.to_string_lossy()))?;
-    Ok(files
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().map(|ext| ext == "dem").unwrap_or(false)))
+    let mut demos = Vec::new();
+    for entry in files {
+        let entry = entry.map_err(|err| format!("reading {}: {err}", dir.display()))?;
+        let path = entry.path();
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("dem"))
+            && path
+                .metadata()
+                .map_err(|err| format!("{}: {err}", path.display()))?
+                .is_file()
+        {
+            demos.push(path);
+        }
+    }
+    Ok(demos.into_iter())
 }
 
 fn run_demos_by_number(prefix: &Path) -> Result<impl DoubleEndedIterator<Item = PathBuf>, String> {
@@ -124,17 +136,21 @@ fn run_demos_by_number(prefix: &Path) -> Result<impl DoubleEndedIterator<Item = 
     };
 
     let dir = prefix.parent().unwrap();
-    let mut demos: Vec<_> = demos_in_folder(dir)?
-        .filter_map(|path| {
-            path.file_stem()
-                .and_then(OsStr::to_str)
-                .filter(|name| name.starts_with(&name_prefix))
-                .and_then(|name| name[name_prefix.len()..].parse::<usize>().ok())
-                .map(|number| (path, number))
-        })
-        .collect();
+    let mut demos = Vec::new();
+    for path in demos_in_folder(dir)? {
+        let stem = path
+            .file_stem()
+            .and_then(OsStr::to_str)
+            .ok_or_else(|| format!("invalid demo filename {}", path.display()))?;
+        if let Some(number) = stem
+            .strip_prefix(&name_prefix)
+            .and_then(|n| n.parse::<usize>().ok())
+        {
+            demos.push((path, number));
+        }
+    }
 
-    demos.sort_unstable_by_key(|(_, number)| *number);
+    demos.sort_unstable_by(|(a, i), (b, j)| i.cmp(j).then_with(|| a.cmp(b)));
 
     Ok(demos.into_iter().map(|(path, _)| path))
 }
@@ -149,26 +165,46 @@ pub fn queue_for_playing(
     marker: MainThreadMarker,
     paths: impl DoubleEndedIterator<Item = PathBuf>,
 ) {
-    let mut demos = DEMOS.borrow_mut(marker);
+    let batch = match prepare_batch(paths) {
+        Ok(batch) if batch.is_empty() => {
+            con_print(marker, "Error: no demos found.\n");
+            return;
+        }
+        Ok(batch) => batch,
+        Err(err) => {
+            con_print(marker, &format!("Error: {err}.\n"));
+            return;
+        }
+    };
+    let count = batch.len();
+    DEMOS.borrow_mut(marker).extend(batch);
+    con_print(marker, &format!("Playing {count} demos.\n"));
+    set_next_demo(marker);
+    prepend_command(marker, "demos\n");
+}
 
+fn prepare_batch(paths: impl DoubleEndedIterator<Item = PathBuf>) -> Result<Vec<Vec<u8>>, String> {
+    let mut demos = Vec::new();
     for mut path in paths.rev() {
         // find_demos() already returns files with .dem extensions. We can strip them, but only if
         // there's no second extension: in that case, playdemo won't append .dem for us.
-        if Path::new(path.file_stem().unwrap()).extension().is_none() {
+        let stem = path
+            .file_stem()
+            .ok_or_else(|| format!("invalid name {}", path.display()))?;
+        if Path::new(stem).extension().is_none() && path.extension() == Some(OsStr::new("dem")) {
             path.set_extension("");
         }
 
         debug!("Demo filename: {:?}", path);
 
-        let demo = path.into_os_string().into_string().unwrap();
+        let demo = path
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "invalid demo filename")?;
 
         // We have 16 * 32 = 512 bytes of storage in the cls.demos array.
         if demo.len() >= 512 {
-            con_print(
-                marker,
-                &format!("Error: filename {demo} is longer than 511 characters.\n"),
-            );
-            return;
+            return Err(format!("filename {demo} is longer than 511 bytes"));
         }
 
         let mut demo = demo.into_bytes();
@@ -176,17 +212,19 @@ pub fn queue_for_playing(
         demos.push(demo);
     }
 
-    if demos.is_empty() {
-        con_print(marker, "Error: no demos found.\n");
-        return;
-    }
+    Ok(demos)
+}
 
-    con_print(marker, &format!("Playing {} demos.\n", demos.len()));
-
-    drop(demos);
-    set_next_demo(marker);
-
-    prepend_command(marker, "demos\n");
+#[test]
+fn validate_batch_before_installing_it() {
+    assert!(prepare_batch([PathBuf::from("a".repeat(512)), "ok.dem".into()].into_iter()).is_err());
+    let batch =
+        prepare_batch([PathBuf::from("a.dem"), "b.1.dem".into(), "c.DEM".into()].into_iter())
+            .unwrap();
+    assert_eq!(
+        batch,
+        [b"c.DEM\0".to_vec(), b"b.1.dem\0".to_vec(), b"a\0".to_vec()]
+    );
 }
 
 pub fn set_next_demo(marker: MainThreadMarker) {
