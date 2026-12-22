@@ -534,7 +534,7 @@ impl Recorder {
 }
 
 fn thread(
-    vulkan: Option<Vulkan>,
+    mut vulkan: Option<Vulkan>,
     mut muxer: Muxer,
     mut pixels: Option<Box<[u8]>>,
     mut sampling_buffers: Option<(Box<[u16]>, Box<[u8]>)>,
@@ -543,7 +543,7 @@ fn thread(
 ) {
     while let Ok(message) = r.recv() {
         match process_message(
-            vulkan.as_ref(),
+            vulkan.as_mut(),
             &mut muxer,
             &s,
             &mut pixels,
@@ -567,7 +567,7 @@ fn thread(
 }
 
 fn process_message(
-    vulkan: Option<&Vulkan>,
+    vulkan: Option<&mut Vulkan>,
     muxer: &mut Muxer,
     s: &Sender<ThreadToMain>,
     pixels: &mut Option<Box<[u8]>>,
