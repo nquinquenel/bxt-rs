@@ -117,7 +117,17 @@ impl Muxer {
             "-i", "pipe:"
         ];
 
-        if pixel_format == PixelFormat::Rgb24Flipped {
+        if pixel_format == PixelFormat::Rgb24Flipped && custom_ffmpeg_args.is_some() {
+            // Preserve the original pixel-format choice for custom encoders. A custom
+            // video filter owns the entire chain, including the vertical flip.
+            let has_filter = custom_ffmpeg_args.unwrap_or_default().iter().any(|arg| {
+                matches!(*arg, "-vf" | "-filter:v" | "-filter" | "-filter_complex")
+                    || arg.starts_with("-filter:v:")
+            });
+            if !has_filter {
+                args.extend_from_slice(&["-vf", "vflip"]);
+            }
+        } else if pixel_format == PixelFormat::Rgb24Flipped {
             // RGB readback is bottom-up and full range. Match the Vulkan shader.
             args.extend_from_slice(&[
                 "-vf",
