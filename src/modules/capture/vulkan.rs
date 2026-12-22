@@ -972,62 +972,78 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
         });
     let image_view_acquired = unsafe { device.create_image_view(&create_info, None)? };
 
-    // Image for the sampling buffer.
-    let create_info = vk::ImageCreateInfo {
-        image_type: vk::ImageType::TYPE_2D,
-        format: vk::Format::R16G16B16A16_UNORM,
-        extent: vk::Extent3D {
-            width,
-            height,
-            depth: 1,
-        },
-        mip_levels: 1,
-        array_layers: 1,
-        samples: vk::SampleCountFlags::TYPE_1,
-        tiling: vk::ImageTiling::OPTIMAL,
-        usage: vk::ImageUsageFlags::STORAGE // For updating during the sampling stage.
+    let (image_sample, image_sample_memory, sampler_sample, image_view_sample) = if is_sampling {
+        // Image for the sampling buffer.
+        let create_info = vk::ImageCreateInfo {
+            image_type: vk::ImageType::TYPE_2D,
+            format: vk::Format::R16G16B16A16_UNORM,
+            extent: vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            },
+            mip_levels: 1,
+            array_layers: 1,
+            samples: vk::SampleCountFlags::TYPE_1,
+            tiling: vk::ImageTiling::OPTIMAL,
+            usage: vk::ImageUsageFlags::STORAGE // For updating during the sampling stage.
             | vk::ImageUsageFlags::TRANSFER_DST // For clearing.
             | vk::ImageUsageFlags::SAMPLED, // For reading during YUV conversion.
-        sharing_mode: vk::SharingMode::EXCLUSIVE,
-        ..Default::default()
+            sharing_mode: vk::SharingMode::EXCLUSIVE,
+            ..Default::default()
+        };
+        let image_sample = unsafe { device.create_image(&create_info, None)? };
+
+        let image_sample_memory_requirements =
+            unsafe { device.get_image_memory_requirements(image_sample) };
+        let image_sample_memory_type_index = find_memorytype_index(
+            &image_sample_memory_requirements,
+            &memory_properties,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )
+        .ok_or_else(|| eyre!("couldn't find image_sample memory type"))?;
+        let create_info = vk::MemoryAllocateInfo::builder()
+            .allocation_size(image_sample_memory_requirements.size)
+            .memory_type_index(image_sample_memory_type_index);
+        let image_sample_memory = unsafe { device.allocate_memory(&create_info, None)? };
+        unsafe { device.bind_image_memory(image_sample, image_sample_memory, 0)? };
+
+        // Sampler for the image for the sampling buffer.
+        let create_info = vk::SamplerCreateInfo::builder()
+            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .unnormalized_coordinates(true);
+        let sampler_sample = unsafe { device.create_sampler(&create_info, None)? };
+
+        // Image view for the image for the sampling buffer.
+        let create_info = vk::ImageViewCreateInfo::builder()
+            .image(image_sample)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(vk::Format::R16G16B16A16_UNORM)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        let image_view_sample = unsafe { device.create_image_view(&create_info, None)? };
+
+        (
+            image_sample,
+            image_sample_memory,
+            sampler_sample,
+            image_view_sample,
+        )
+    } else {
+        (
+            vk::Image::null(),
+            vk::DeviceMemory::null(),
+            vk::Sampler::null(),
+            vk::ImageView::null(),
+        )
     };
-    let image_sample = unsafe { device.create_image(&create_info, None)? };
-
-    let image_sample_memory_requirements =
-        unsafe { device.get_image_memory_requirements(image_sample) };
-    let image_sample_memory_type_index = find_memorytype_index(
-        &image_sample_memory_requirements,
-        &memory_properties,
-        vk::MemoryPropertyFlags::DEVICE_LOCAL,
-    )
-    .ok_or_else(|| eyre!("couldn't find image_sample memory type"))?;
-    let create_info = vk::MemoryAllocateInfo::builder()
-        .allocation_size(image_sample_memory_requirements.size)
-        .memory_type_index(image_sample_memory_type_index);
-    let image_sample_memory = unsafe { device.allocate_memory(&create_info, None)? };
-    unsafe { device.bind_image_memory(image_sample, image_sample_memory, 0)? };
-
-    // Sampler for the image for the sampling buffer.
-    let create_info = vk::SamplerCreateInfo::builder()
-        .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-        .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-        .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-        .unnormalized_coordinates(true);
-    let sampler_sample = unsafe { device.create_sampler(&create_info, None)? };
-
-    // Image view for the image for the sampling buffer.
-    let create_info = vk::ImageViewCreateInfo::builder()
-        .image(image_sample)
-        .view_type(vk::ImageViewType::TYPE_2D)
-        .format(vk::Format::R16G16B16A16_UNORM)
-        .subresource_range(vk::ImageSubresourceRange {
-            aspect_mask: vk::ImageAspectFlags::COLOR,
-            base_mip_level: 0,
-            level_count: 1,
-            base_array_layer: 0,
-            layer_count: 1,
-        });
-    let image_view_sample = unsafe { device.create_image_view(&create_info, None)? };
 
     // Semaphore.
     #[cfg(unix)]
@@ -1114,24 +1130,30 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
     let descriptor_set_layout_color_conversion =
         unsafe { device.create_descriptor_set_layout(&create_info, None)? };
 
-    // Descriptor set layout for the accumulation shader.
-    let bindings = [
-        vk::DescriptorSetLayoutBinding::builder()
-            .binding(0)
-            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-            .descriptor_count(1)
-            .stage_flags(vk::ShaderStageFlags::COMPUTE)
-            .build(),
-        vk::DescriptorSetLayoutBinding::builder()
-            .binding(1)
-            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-            .descriptor_count(1)
-            .stage_flags(vk::ShaderStageFlags::COMPUTE)
-            .build(),
-    ];
-    let create_info = vk::DescriptorSetLayoutCreateInfo::builder().bindings(&bindings);
-    let descriptor_set_layout_accumulate =
-        unsafe { device.create_descriptor_set_layout(&create_info, None)? };
+    let descriptor_set_layout_accumulate = if is_sampling {
+        // Descriptor set layout for the accumulation shader.
+        let bindings = [
+            vk::DescriptorSetLayoutBinding::builder()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                .build(),
+            vk::DescriptorSetLayoutBinding::builder()
+                .binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                .build(),
+        ];
+        let create_info = vk::DescriptorSetLayoutCreateInfo::builder().bindings(&bindings);
+        let descriptor_set_layout_accumulate =
+            unsafe { device.create_descriptor_set_layout(&create_info, None)? };
+
+        descriptor_set_layout_accumulate
+    } else {
+        vk::DescriptorSetLayout::null()
+    };
 
     // Descriptor pool.
     let create_info = vk::DescriptorPoolCreateInfo::builder()
@@ -1159,10 +1181,10 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
     ];
     let create_info = vk::DescriptorSetAllocateInfo::builder()
         .descriptor_pool(descriptor_pool)
-        .set_layouts(&set_layouts);
+        .set_layouts(&set_layouts[..if is_sampling { 2 } else { 1 }]);
     let descriptor_sets = unsafe { device.allocate_descriptor_sets(&create_info)? };
     let descriptor_set_color_conversion = descriptor_sets[0];
-    let descriptor_set_accumulate = descriptor_sets[1];
+    let descriptor_set_accumulate = descriptor_sets.get(1).copied().unwrap_or_default();
 
     let image_info = if is_sampling {
         vk::DescriptorImageInfo::builder()
@@ -1193,30 +1215,32 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
         .buffer_info(&buffer_info);
     unsafe { device.update_descriptor_sets(&[*image_descriptor_set, *buffer_descriptor_set], &[]) };
 
-    let image_info = vk::DescriptorImageInfo::builder()
-        .image_view(image_view_acquired)
-        .image_layout(vk::ImageLayout::GENERAL);
-    let image_info = [*image_info];
-    let image_acquired_descriptor_set = vk::WriteDescriptorSet::builder()
-        .dst_set(descriptor_set_accumulate)
-        .dst_binding(0)
-        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-        .image_info(&image_info);
-    let image_info = vk::DescriptorImageInfo::builder()
-        .image_view(image_view_sample)
-        .image_layout(vk::ImageLayout::GENERAL);
-    let image_info = [*image_info];
-    let image_sample_descriptor_set = vk::WriteDescriptorSet::builder()
-        .dst_set(descriptor_set_accumulate)
-        .dst_binding(1)
-        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-        .image_info(&image_info);
-    unsafe {
-        device.update_descriptor_sets(
-            &[*image_acquired_descriptor_set, *image_sample_descriptor_set],
-            &[],
-        )
-    };
+    if is_sampling {
+        let image_info = vk::DescriptorImageInfo::builder()
+            .image_view(image_view_acquired)
+            .image_layout(vk::ImageLayout::GENERAL);
+        let image_info = [*image_info];
+        let image_acquired_descriptor_set = vk::WriteDescriptorSet::builder()
+            .dst_set(descriptor_set_accumulate)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+            .image_info(&image_info);
+        let image_info = vk::DescriptorImageInfo::builder()
+            .image_view(image_view_sample)
+            .image_layout(vk::ImageLayout::GENERAL);
+        let image_info = [*image_info];
+        let image_sample_descriptor_set = vk::WriteDescriptorSet::builder()
+            .dst_set(descriptor_set_accumulate)
+            .dst_binding(1)
+            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+            .image_info(&image_info);
+        unsafe {
+            device.update_descriptor_sets(
+                &[*image_acquired_descriptor_set, *image_sample_descriptor_set],
+                &[],
+            )
+        };
+    }
 
     // Shader (color conversion).
     let shader_code = include_bytes!("color_conversion.spv");
@@ -1247,38 +1271,54 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
             .map_err(|(_, err)| err)?[0]
     };
 
-    // Shader (accumulate).
-    let shader_code = include_bytes!("accumulate.spv");
-    let shader_code = read_spv(&mut Cursor::new(&shader_code[..]))?;
+    let (shader_module_accumulate, pipeline_layout_accumulate, pipeline_accumulate) = if is_sampling
+    {
+        // Shader (accumulate).
+        let shader_code = include_bytes!("accumulate.spv");
+        let shader_code = read_spv(&mut Cursor::new(&shader_code[..]))?;
 
-    let create_info = vk::ShaderModuleCreateInfo::builder().code(&shader_code);
-    let shader_module_accumulate = unsafe { device.create_shader_module(&create_info, None)? };
+        let create_info = vk::ShaderModuleCreateInfo::builder().code(&shader_code);
+        let shader_module_accumulate = unsafe { device.create_shader_module(&create_info, None)? };
 
-    // Pipeline (accumulate).
-    let set_layouts = [descriptor_set_layout_accumulate];
-    let push_constant_ranges = [vk::PushConstantRange::builder()
-        .offset(0)
-        .size(std::mem::size_of::<f32>() as u32)
-        .stage_flags(vk::ShaderStageFlags::COMPUTE)
-        .build()];
-    let create_info = vk::PipelineLayoutCreateInfo::builder()
-        .set_layouts(&set_layouts)
-        .push_constant_ranges(&push_constant_ranges);
-    let pipeline_layout_accumulate = unsafe { device.create_pipeline_layout(&create_info, None)? };
+        // Pipeline (accumulate).
+        let set_layouts = [descriptor_set_layout_accumulate];
+        let push_constant_ranges = [vk::PushConstantRange::builder()
+            .offset(0)
+            .size(std::mem::size_of::<f32>() as u32)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .build()];
+        let create_info = vk::PipelineLayoutCreateInfo::builder()
+            .set_layouts(&set_layouts)
+            .push_constant_ranges(&push_constant_ranges);
+        let pipeline_layout_accumulate =
+            unsafe { device.create_pipeline_layout(&create_info, None)? };
 
-    let name = b"main\0";
-    let name = unsafe { CStr::from_ptr(name.as_ptr().cast()) };
-    let stage = vk::PipelineShaderStageCreateInfo::builder()
-        .stage(vk::ShaderStageFlags::COMPUTE)
-        .module(shader_module_accumulate)
-        .name(name);
-    let create_info = vk::ComputePipelineCreateInfo::builder()
-        .stage(*stage)
-        .layout(pipeline_layout_accumulate);
-    let pipeline_accumulate = unsafe {
-        device
-            .create_compute_pipelines(vk::PipelineCache::null(), &[*create_info], None)
-            .map_err(|(_, err)| err)?[0]
+        let name = b"main\0";
+        let name = unsafe { CStr::from_ptr(name.as_ptr().cast()) };
+        let stage = vk::PipelineShaderStageCreateInfo::builder()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(shader_module_accumulate)
+            .name(name);
+        let create_info = vk::ComputePipelineCreateInfo::builder()
+            .stage(*stage)
+            .layout(pipeline_layout_accumulate);
+        let pipeline_accumulate = unsafe {
+            device
+                .create_compute_pipelines(vk::PipelineCache::null(), &[*create_info], None)
+                .map_err(|(_, err)| err)?[0]
+        };
+
+        (
+            shader_module_accumulate,
+            pipeline_layout_accumulate,
+            pipeline_accumulate,
+        )
+    } else {
+        (
+            vk::ShaderModule::null(),
+            vk::PipelineLayout::null(),
+            vk::Pipeline::null(),
+        )
     };
 
     // Release image for the OpenGL frame and signal semaphore.
@@ -1336,6 +1376,11 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
             layer_count: 1,
         });
 
+    let barriers = [
+        *image_frame_memory_barrier,
+        *image_acquired_memory_barrier,
+        *image_sample_memory_barrier,
+    ];
     unsafe {
         device.cmd_pipeline_barrier(
             command_buffer_acquire,
@@ -1344,60 +1389,57 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
             vk::DependencyFlags::empty(),
             &[],
             &[],
-            &[
-                *image_frame_memory_barrier,
-                *image_acquired_memory_barrier,
-                *image_sample_memory_barrier,
-            ],
+            &barriers[..if is_sampling { 3 } else { 2 }],
         )
     };
 
-    // Clear the sampling buffer image.
-    unsafe {
-        device.cmd_clear_color_image(
-            command_buffer_acquire,
-            image_sample,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            &vk::ClearColorValue::default(),
-            &[vk::ImageSubresourceRange {
+    if is_sampling {
+        // Clear the sampling buffer image.
+        unsafe {
+            device.cmd_clear_color_image(
+                command_buffer_acquire,
+                image_sample,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &vk::ClearColorValue::default(),
+                &[vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                }],
+            )
+        };
+
+        // Transition the sampling buffer image to the correct layout (for accumulation).
+        let image_sample_memory_barrier = vk::ImageMemoryBarrier::builder()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
+            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .new_layout(vk::ImageLayout::GENERAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image_sample)
+            .subresource_range(vk::ImageSubresourceRange {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
                 base_mip_level: 0,
                 level_count: 1,
                 base_array_layer: 0,
                 layer_count: 1,
-            }],
-        )
-    };
+            });
 
-    // Transition the sampling buffer image to the correct layout (for accumulation).
-    let image_sample_memory_barrier = vk::ImageMemoryBarrier::builder()
-        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-        .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
-        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-        .new_layout(vk::ImageLayout::GENERAL)
-        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-        .image(image_sample)
-        .subresource_range(vk::ImageSubresourceRange {
-            aspect_mask: vk::ImageAspectFlags::COLOR,
-            base_mip_level: 0,
-            level_count: 1,
-            base_array_layer: 0,
-            layer_count: 1,
-        });
-
-    unsafe {
-        device.cmd_pipeline_barrier(
-            command_buffer_acquire,
-            vk::PipelineStageFlags::TRANSFER,
-            vk::PipelineStageFlags::COMPUTE_SHADER,
-            vk::DependencyFlags::empty(),
-            &[],
-            &[],
-            &[*image_sample_memory_barrier],
-        )
-    };
-
+        unsafe {
+            device.cmd_pipeline_barrier(
+                command_buffer_acquire,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[*image_sample_memory_barrier],
+            )
+        };
+    }
     unsafe { device.end_command_buffer(command_buffer_acquire)? };
 
     let create_info = vk::FenceCreateInfo::default();
