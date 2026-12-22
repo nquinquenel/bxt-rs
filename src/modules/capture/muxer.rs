@@ -118,7 +118,14 @@ impl Muxer {
         ];
 
         if pixel_format == PixelFormat::Rgb24Flipped {
-            args.extend_from_slice(&["-vf", "vflip"]);
+            // RGB readback is bottom-up and full range. Match the Vulkan shader.
+            args.extend_from_slice(&[
+                "-vf",
+                "vflip,scale=in_range=full:out_range=tv:out_color_matrix=bt709:out_h_chr_pos=128:out_v_chr_pos=128,format=yuv420p",
+                "-colorspace", "bt709",
+                "-color_range", "tv",
+                "-chroma_sample_location", "center",
+            ]);
         }
 
         if let Some(custom_ffmpeg_args) = custom_ffmpeg_args {
