@@ -37,8 +37,18 @@ pub fn lerp(v0: f32, v1: f32, t: f64) -> f32 {
 
 /// Difference between curr and next
 pub fn angle_diff(curr: f32, next: f32) -> f32 {
-    let curr = curr.to_radians();
-    let next = next.to_radians();
+    (next - curr + 180.).rem_euclid(360.) - 180.
+}
 
-    (-(curr - next).sin()).asin().to_degrees()
+#[test]
+fn signed_camera_turns() {
+    for (a, b, delta) in [
+        (0., 150., 150.),
+        (150., 0., -150.),
+        (350., 10., 20.),
+        (10., 350., -20.),
+        (0., 180., -180.),
+    ] {
+        assert_eq!(angle_diff(a, b), delta);
+    }
 }
