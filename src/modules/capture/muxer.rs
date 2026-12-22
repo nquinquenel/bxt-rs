@@ -6,9 +6,9 @@ use std::process::{Child, Command, Stdio};
 use thiserror::Error;
 
 pub struct Muxer {
-    audio_only: bool,
     child: Child,
     video_pts: u64,
+    audio_only: bool,
     audio_pts: u64,
 }
 
@@ -99,6 +99,7 @@ fn packet<W: Write>(mut writer: W, startcode: u64, data: &[u8]) -> Result<(), io
 impl Muxer {
     #[instrument(name = "Muxer::new")]
     pub fn new(
+        audio_rate: u64,
         width: u64,
         height: u64,
         fps: u64,
@@ -106,7 +107,6 @@ impl Muxer {
         filename: &str,
         custom_ffmpeg_args: Option<&[&str]>,
     ) -> Result<Self, MuxerInitError> {
-        let audio_only = filename.ends_with(".wav");
         #[rustfmt::skip]
         let mut args = vec![
             "-loglevel", "error",
@@ -119,27 +119,13 @@ impl Muxer {
             "-i", "pipe:"
         ];
 
-        let rate = "22050".to_owned();
-        if audio_only {
-            args = vec![
-                "-loglevel",
-                "error",
-                "-f",
-                "s16le",
-                "-ar",
-                &rate,
-                "-ac",
-                "2",
-                "-i",
-                "pipe:",
-            ];
-        } else if pixel_format == PixelFormat::Rgb24Flipped {
+        if pixel_format == PixelFormat::Rgb24Flipped {
             args.extend_from_slice(&["-vf", "vflip"]);
         }
 
         if let Some(custom_ffmpeg_args) = custom_ffmpeg_args {
             args.extend_from_slice(custom_ffmpeg_args);
-        } else if !audio_only {
+        } else {
             #[rustfmt::skip]
             args.extend_from_slice(&[
                 "-c:v", "libx264",
@@ -155,6 +141,28 @@ impl Muxer {
             filename,
         ]);
 
+        let audio_only = filename.ends_with(".wav");
+        let rate = audio_rate.to_string();
+        if audio_only {
+            // WAV uses raw PCM. The video preset, filters and MP4 options do not apply.
+            args = vec![
+                "-loglevel",
+                "error",
+                "-f",
+                "s16le",
+                "-ar",
+                &rate,
+                "-ac",
+                "2",
+                "-i",
+                "pipe:",
+                "-c:a",
+                "pcm_s16le",
+                "-y",
+                filename,
+            ];
+        }
+
         let mut command = Command::new("ffmpeg");
         command
             .args(&args)
@@ -169,18 +177,19 @@ impl Muxer {
         let mut child = info_span!("spawn")
             .in_scope(|| command.spawn())
             .map_err(MuxerInitError::FfmpegSpawn)?;
-        if audio_only {
-            return Ok(Self {
-                child,
-                audio_only,
-                video_pts: 0,
-                audio_pts: 0,
-            });
-        }
         let mut writer = child.stdin.as_mut().unwrap();
 
         const MAIN_STARTCODE: u64 = 0x4e4d7a561f5f04ad;
         const STREAM_STARTCODE: u64 = 0x4e5311405bf2f9db;
+
+        if audio_only {
+            return Ok(Self {
+                child,
+                video_pts: 0,
+                audio_pts: 0,
+                audio_only,
+            });
+        }
 
         writer.write_all(b"nut/multimedia container\0")?;
 
@@ -245,10 +254,10 @@ impl Muxer {
         packet(&mut writer, STREAM_STARTCODE, &buf)?;
 
         Ok(Self {
-            audio_only,
             child,
             video_pts: 0,
             audio_pts: 0,
+            audio_only: filename.ends_with(".wav"),
         })
     }
 
@@ -301,6 +310,7 @@ impl Muxer {
             self.audio_pts += data.len() as u64 / 4;
             return Ok(());
         }
+
         const SYNCPOINT_STARTCODE: u64 = 0x4e4be4adeeca4569;
 
         let mut writer = self.child.stdin.as_mut().unwrap();

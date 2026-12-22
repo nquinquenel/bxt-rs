@@ -98,6 +98,7 @@ impl Recorder {
     #[allow(clippy::too_many_arguments)]
     #[instrument(name = "Recorder::init")]
     pub unsafe fn init(
+        audio_rate: i32,
         width: i32,
         height: i32,
         fps: u64,
@@ -109,6 +110,7 @@ impl Recorder {
         sampling_min_fps: f64,
     ) -> eyre::Result<Recorder> {
         let audio_only = matches!(capture_type, CaptureType::AudioOnly);
+        let sampling_exposure = if audio_only { 0. } else { sampling_exposure };
         ensure!(
             audio_only || (width % 2 == 0 && height % 2 == 0),
             "can't handle odd game resolutions yet: {}×{}",
@@ -169,6 +171,7 @@ impl Recorder {
         };
 
         let muxer = match Muxer::new(
+            audio_rate as u64,
             width as u64,
             height as u64,
             fps,
