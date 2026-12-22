@@ -401,8 +401,9 @@ impl Vulkan {
 
         self.device.cmd_dispatch(
             self.command_buffer_color_conversion,
-            (self.width + 4 - 1) / 4,
-            (self.height + 4 - 1) / 4,
+            // Each 4x4 workgroup converts eight pixels per axis.
+            self.width.div_ceil(8),
+            self.height.div_ceil(8),
             1,
         );
 
