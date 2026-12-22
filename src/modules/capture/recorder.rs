@@ -49,7 +49,7 @@ pub struct Recorder {
     acquired_image: bool,
 
     /// Vulkan recording and muxing thread.
-    thread: JoinHandle<()>,
+    thread: JoinHandle<std::io::Result<(u64, u64)>>,
 
     /// Sender for messages to the thread.
     sender: Sender<MainToThread>,
@@ -61,7 +61,7 @@ pub struct Recorder {
     thread_error: Option<eyre::Report>,
 
     /// FFmpeg output from the thread if it sent one.
-    ffmpeg_output: Option<std::io::Result<String>>,
+    ffmpeg_output: Option<String>,
 
     /// How we're capturing the frames.
     capture_type: CaptureType,
@@ -90,7 +90,7 @@ enum ThreadToMain {
     ExternalHandles(ExternalHandles),
     AcquiredImage,
     PixelBuffer(Box<[u8]>),
-    FfmpegOutput(std::io::Result<String>),
+    FfmpegOutput(String),
 }
 
 impl Recorder {
@@ -270,6 +270,14 @@ impl Recorder {
                 .take()
                 .unwrap_or_else(|| eyre!("recording thread error"))),
             Ok(ThreadToMain::Error(err)) => Err(err),
+            Ok(ThreadToMain::FfmpegOutput(output)) => {
+                // A failed send may already have consumed the worker error.
+                self.ffmpeg_output = Some(output);
+                Err(self
+                    .thread_error
+                    .take()
+                    .unwrap_or_else(|| eyre!("recording worker stopped")))
+            }
             Ok(message) => Ok(message),
         }
     }
@@ -495,20 +503,21 @@ impl Recorder {
             }
         }
 
-        self.thread
+        let counts = self
+            .thread
             .join()
             .map_err(|_| eyre!("recording worker panicked"))?;
-        let result = self
+        if let Some(err) = self.thread_error {
+            return Err(err);
+        }
+        let diagnostics = self
             .ffmpeg_output
             .take()
             .ok_or_else(|| eyre!("missing encoder result"))?;
-        if let Some(err) = self.thread_error {
-            if let Err(encoder) = result {
-                return Err(err.wrap_err(encoder));
-            }
-            return Err(err);
-        }
-        Ok(result?)
+        let (frames, samples) = counts?;
+        Ok(format!(
+            "Recording finalized ({frames} frames, {samples} stereo samples).\n{diagnostics}"
+        ))
     }
 
     pub fn reset_opengl(&mut self) {
@@ -547,7 +556,7 @@ fn thread(
     mut sampling_buffers: Option<(Box<[u16]>, Box<[u8]>)>,
     s: Sender<ThreadToMain>,
     r: Receiver<MainToThread>,
-) {
+) -> std::io::Result<(u64, u64)> {
     while let Ok(message) = r.recv() {
         match process_message(
             vulkan.as_ref(),
@@ -563,14 +572,24 @@ fn thread(
                 }
             }
             Err(err) => {
-                s.send(ThreadToMain::Error(err)).unwrap();
+                // Unblock a producer waiting on a full input queue before sending
+                // the worker error followed by the encoder diagnostics.
+                drop(r);
+                let _ = s.send(ThreadToMain::Error(err));
                 break;
             }
         }
     }
 
+    let counts = muxer.counts();
     let output = muxer.close();
+    let output = output.unwrap_or_else(|err| {
+        let diagnostic = err.to_string();
+        let _ = s.send(ThreadToMain::Error(err.into()));
+        diagnostic
+    });
     s.send(ThreadToMain::FfmpegOutput(output)).unwrap();
+    counts
 }
 
 fn process_message(

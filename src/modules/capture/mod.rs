@@ -282,7 +282,7 @@ fn finish_capture(marker: MainThreadMarker, mut complete: bool) {
     let stopped = !matches!(old_state, State::Idle);
     let result = match old_state {
         State::Idle => None,
-        State::Starting(_) => Some("Recording cancelled before first frame.".to_owned()),
+        State::Starting(..) => Some("Recording cancelled before first frame.".to_owned()),
         State::Recording(recorder) => Some(match recorder.finish() {
             Ok(msg) if complete => msg,
             Ok(_) => "Recording incomplete.".to_owned(),
