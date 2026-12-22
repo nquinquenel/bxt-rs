@@ -200,7 +200,7 @@ pub enum SoundCaptureMode {
 #[allow(clippy::large_enum_variant)]
 enum State {
     Idle,
-    Starting(String),
+    Starting(String, bool),
     Recording(Recorder),
 }
 
@@ -224,6 +224,14 @@ fn cap_start(marker: MainThreadMarker) {
 }
 
 pub fn cap_start_with_filename(marker: MainThreadMarker, filename: String) {
+    start_capture(marker, filename, true);
+}
+
+pub fn cap_start_unique(marker: MainThreadMarker, filename: String) {
+    start_capture(marker, filename, false);
+}
+
+fn start_capture(marker: MainThreadMarker, filename: String, overwrite: bool) {
     if !Capture.is_enabled(marker) {
         return;
     }
@@ -242,7 +250,7 @@ pub fn cap_start_with_filename(marker: MainThreadMarker, filename: String) {
         return;
     }
 
-    *state = State::Starting(filename);
+    *state = State::Starting(filename, overwrite);
 }
 
 static BXT_CAP_STOP: Command = Command::new(
@@ -305,7 +313,7 @@ pub unsafe fn capture_frame(marker: MainThreadMarker) {
     let (width, height) = engine::get_resolution(marker);
 
     // Initialize the recording if needed.
-    if let State::Starting(ref filename) = *state {
+    if let State::Starting(ref filename, overwrite) = *state {
         let fps = BXT_CAP_FPS.as_u64(marker).max(1);
         let slowdown = BXT_CAP_SLOWDOWN.as_f32(marker).max(0.1) as f64;
 
@@ -354,6 +362,7 @@ pub unsafe fn capture_frame(marker: MainThreadMarker) {
             slowdown,
             capture_type,
             filename,
+            overwrite,
             custom_ffmpeg_args,
             sampling_exposure,
             sampling_min_fps,
