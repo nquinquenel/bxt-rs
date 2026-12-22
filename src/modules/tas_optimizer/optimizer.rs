@@ -635,7 +635,7 @@ fn mutate_single_frame_bulk<R: Rng>(change_pitch: bool, hltas: &mut HLTAS, rng: 
     if !same_frame_time_bulks.is_empty() {
         // Frame bulks closer to the current one get weighted more.
         let other_index = *same_frame_time_bulks
-            .choose_weighted(rng, |i| i.abs_diff(index))
+            .choose_weighted(rng, |i| mutation_weight(i.abs_diff(index)))
             .unwrap();
 
         let other_frame_bulk = hltas.frame_bulks_mut().nth(other_index).unwrap();
@@ -649,7 +649,7 @@ fn mutate_single_frame_bulk<R: Rng>(change_pitch: bool, hltas: &mut HLTAS, rng: 
         let min_frame_count_difference =
             (other_frame_bulk.frame_count.get().conv::<i64>() - u32::MAX.conv::<i64>()).max(-10);
 
-        let frame_count_difference_range = min_frame_count_difference..max_frame_count_difference;
+        let frame_count_difference_range = min_frame_count_difference..=max_frame_count_difference;
 
         let frame_bulk = hltas.frame_bulks_mut().nth(index).unwrap();
         let difference = frame_bulk.frame_count.pipe_ref_mut(|count| {
@@ -746,3 +746,13 @@ fn mutate_pitch<R: Rng>(rng: &mut R, frame_bulk: &mut FrameBulk) {
 }
 
 // proptest: after simulating, self.frames.len() = frame count + 1
+
+fn mutation_weight(distance: usize) -> f64 {
+    1. / (1. + distance as f64)
+}
+
+#[test]
+fn closer_frame_bulks_have_more_weight() {
+    assert!(mutation_weight(1) > mutation_weight(10));
+    assert!(mutation_weight(usize::MAX) > 0.);
+}

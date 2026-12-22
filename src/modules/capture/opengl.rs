@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
 use std::ptr::null;
 
 use color_eyre::eyre::{self, eyre, WrapErr};
@@ -14,6 +16,9 @@ pub struct OpenGl {
     texture: u32,
     semaphore: u32,
     framebuffer: u32,
+    // Keep the exported handles alive through the last GL use on Windows.
+    #[cfg(windows)]
+    _imports: (ExternalObject, ExternalObject),
 }
 
 impl Drop for OpenGl {
@@ -97,38 +102,42 @@ impl OpenGl {
             gl,
             gl.BindFramebuffer(gl::DRAW_FRAMEBUFFER, self.framebuffer)
         )?;
-        check!(
-            gl,
-            gl.FramebufferTexture2D(
-                gl::DRAW_FRAMEBUFFER,
-                gl::COLOR_ATTACHMENT0,
-                gl::TEXTURE_2D,
-                self.texture,
-                0,
-            )
-        )?;
-        check!(
-            gl,
-            gl.BlitFramebuffer(
-                0,
-                0,
-                self.width,
-                self.height,
-                0,
-                0,
-                self.width,
-                self.height,
-                gl::COLOR_BUFFER_BIT,
-                gl::NEAREST,
-            )
-        )?;
+        let capture = (|| -> eyre::Result<()> {
+            check!(
+                gl,
+                gl.FramebufferTexture2D(
+                    gl::DRAW_FRAMEBUFFER,
+                    gl::COLOR_ATTACHMENT0,
+                    gl::TEXTURE_2D,
+                    self.texture,
+                    0,
+                )
+            )?;
+            check!(
+                gl,
+                gl.BlitFramebuffer(
+                    0,
+                    0,
+                    self.width,
+                    self.height,
+                    0,
+                    0,
+                    self.width,
+                    self.height,
+                    gl::COLOR_BUFFER_BIT,
+                    gl::NEAREST,
+                )
+            )?;
 
-        // Restore bound framebuffer.
+            Ok(())
+        })();
+        // Restore bound framebuffer even when capture fails.
         check!(
             gl,
             gl.BindFramebuffer(gl::DRAW_FRAMEBUFFER, previous_framebuffer as u32)
         )?;
 
+        capture?;
         // Transfer ownership to Vulkan.
         check!(
             gl,
@@ -164,18 +173,29 @@ pub unsafe fn init(
     // HL leaves some GL errors behind.
     reset_gl_error(gl);
 
-    let mut memory_object = 0;
-    check!(gl, gl.CreateMemoryObjectsEXT(1, &mut memory_object))?;
+    // GL ignores zero names when deleting objects.
+    let mut objects = OpenGl {
+        marker,
+        width,
+        height,
+        memory_object: 0,
+        texture: 0,
+        semaphore: 0,
+        framebuffer: 0,
+        #[cfg(windows)]
+        _imports: (external_image_frame_memory, external_semaphore),
+    };
+    check!(gl, gl.CreateMemoryObjectsEXT(1, &mut objects.memory_object))?;
     check!(
         gl,
-        gl.MemoryObjectParameterivEXT(memory_object, gl::DEDICATED_MEMORY_OBJECT_EXT, &1)
+        gl.MemoryObjectParameterivEXT(objects.memory_object, gl::DEDICATED_MEMORY_OBJECT_EXT, &1)
     )?;
 
     #[cfg(unix)]
     check!(
         gl,
         gl.ImportMemoryFdEXT(
-            memory_object,
+            objects.memory_object,
             size,
             gl::HANDLE_TYPE_OPAQUE_FD_EXT,
             external_image_frame_memory,
@@ -185,15 +205,14 @@ pub unsafe fn init(
     check!(
         gl,
         gl.ImportMemoryWin32HandleEXT(
-            memory_object,
+            objects.memory_object,
             size,
             gl::HANDLE_TYPE_OPAQUE_WIN32_EXT,
-            external_image_frame_memory,
+            objects._imports.0.as_raw_handle().cast(),
         )
     )?;
 
-    let mut texture = 0;
-    check!(gl, gl.GenTextures(1, &mut texture))?;
+    check!(gl, gl.GenTextures(1, &mut objects.texture))?;
 
     // Save previous bound texture.
     let mut previous_texture = 0;
@@ -202,8 +221,8 @@ pub unsafe fn init(
         gl.GetIntegerv(gl::TEXTURE_BINDING_2D, &mut previous_texture)
     )?;
 
-    check!(gl, gl.BindTexture(gl::TEXTURE_2D, texture))?;
-    check!(
+    check!(gl, gl.BindTexture(gl::TEXTURE_2D, objects.texture))?;
+    let storage = check!(
         gl,
         gl.TexStorageMem2DEXT(
             gl::TEXTURE_2D,
@@ -211,44 +230,39 @@ pub unsafe fn init(
             gl::RGBA8,
             width,
             height,
-            memory_object,
+            objects.memory_object,
             0,
         )
-    )?;
+    );
 
     // Restore bound texture.
     check!(gl, gl.BindTexture(gl::TEXTURE_2D, previous_texture as u32))?;
+    storage?;
 
-    let mut semaphore = 0;
-    check!(gl, gl.GenSemaphoresEXT(1, &mut semaphore))?;
+    check!(gl, gl.GenSemaphoresEXT(1, &mut objects.semaphore))?;
 
     #[cfg(unix)]
     check!(
         gl,
-        gl.ImportSemaphoreFdEXT(semaphore, gl::HANDLE_TYPE_OPAQUE_FD_EXT, external_semaphore)
+        gl.ImportSemaphoreFdEXT(
+            objects.semaphore,
+            gl::HANDLE_TYPE_OPAQUE_FD_EXT,
+            external_semaphore
+        )
     )?;
     #[cfg(windows)]
     check!(
         gl,
         gl.ImportSemaphoreWin32HandleEXT(
-            semaphore,
+            objects.semaphore,
             gl::HANDLE_TYPE_OPAQUE_WIN32_EXT,
-            external_semaphore,
+            objects._imports.1.as_raw_handle().cast(),
         )
     )?;
 
-    let mut framebuffer = 0;
-    check!(gl, gl.GenFramebuffers(1, &mut framebuffer))?;
+    check!(gl, gl.GenFramebuffers(1, &mut objects.framebuffer))?;
 
-    Ok(OpenGl {
-        marker,
-        width,
-        height,
-        memory_object,
-        texture,
-        semaphore,
-        framebuffer,
-    })
+    Ok(objects)
 }
 
 #[instrument(name = "OpenGl::capture_with_read_pixels", skip_all)]

@@ -61,7 +61,7 @@ pub struct Recorder {
     thread_error: Option<eyre::Report>,
 
     /// FFmpeg output from the thread if it sent one.
-    ffmpeg_output: Option<String>,
+    ffmpeg_output: Option<std::io::Result<String>>,
 
     /// How we're capturing the frames.
     capture_type: CaptureType,
@@ -69,6 +69,7 @@ pub struct Recorder {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CaptureType {
+    AudioOnly,
     Vulkan(Uuids),
     ReadPixels,
 }
@@ -90,25 +91,29 @@ enum ThreadToMain {
     ExternalHandles(ExternalHandles),
     AcquiredImage,
     PixelBuffer(Box<[u8]>),
-    FfmpegOutput(String),
+    FfmpegOutput(std::io::Result<String>),
 }
 
 impl Recorder {
     #[allow(clippy::too_many_arguments)]
     #[instrument(name = "Recorder::init")]
     pub unsafe fn init(
+        audio_rate: i32,
         width: i32,
         height: i32,
         fps: u64,
         slowdown: f64,
         mut capture_type: CaptureType,
         filename: &str,
+        overwrite: bool,
         custom_ffmpeg_args: Option<&[&str]>,
         sampling_exposure: f64,
         sampling_min_fps: f64,
     ) -> eyre::Result<Recorder> {
+        ensure!(audio_rate > 0, "invalid mixer rate: {audio_rate}");
+        let audio_only = matches!(capture_type, CaptureType::AudioOnly);
         ensure!(
-            width % 2 == 0 && height % 2 == 0,
+            audio_only || (width % 2 == 0 && height % 2 == 0),
             "can't handle odd game resolutions yet: {}×{}",
             width,
             height,
@@ -153,7 +158,7 @@ impl Recorder {
         let sampling_fps = (sampling_min_fps / recording_fps).ceil() * recording_fps;
         let sampling_time_step = 1. / sampling_fps;
 
-        let sampling_buffers = if is_sampling && vulkan.is_none() {
+        let sampling_buffers = if is_sampling && vulkan.is_none() && !audio_only {
             let count = width as usize * height as usize * 3;
             Some((vec![0u16; count].into(), vec![0u8; count].into()))
         } else {
@@ -167,11 +172,13 @@ impl Recorder {
         };
 
         let muxer = match Muxer::new(
+            audio_rate as u64,
             width as u64,
             height as u64,
             fps,
             pixel_format,
             filename,
+            overwrite,
             custom_ffmpeg_args,
         ) {
             Ok(muxer) => muxer,
@@ -197,7 +204,7 @@ impl Recorder {
         let (to_thread_sender, from_main_receiver) = bounded(64);
         let (to_main_sender, from_thread_receiver) = bounded(2);
 
-        let pixels = if vulkan.is_none() {
+        let pixels = if vulkan.is_none() && !audio_only {
             let buffer: Box<[u8]> = vec![0u8; width as usize * height as usize * 3].into();
             let pixels = buffer.clone();
             to_main_sender
@@ -299,6 +306,7 @@ impl Recorder {
     #[instrument(skip_all)]
     pub unsafe fn capture_opengl(&mut self, marker: MainThreadMarker) -> eyre::Result<()> {
         match self.capture_type {
+            CaptureType::AudioOnly => Ok(()),
             CaptureType::Vulkan(_) => {
                 if self.opengl.is_none() {
                     self.initialize_opengl_capturing(marker)?;
@@ -402,6 +410,10 @@ impl Recorder {
 
     #[instrument(skip_all)]
     pub unsafe fn record_last_frame(&mut self) -> eyre::Result<()> {
+        if matches!(self.capture_type, CaptureType::AudioOnly) {
+            self.video_remainder = 0.;
+            return Ok(());
+        }
         if self.is_sampling() {
             loop {
                 let weight = self.current_sampling_weight();
@@ -482,7 +494,7 @@ impl Recorder {
     }
 
     #[instrument(name = "Recorder::finish", skip_all)]
-    pub fn finish(mut self) -> Option<String> {
+    pub fn finish(mut self) -> eyre::Result<String> {
         self.send_to_thread(MainToThread::Finish);
 
         while let Ok(message) = self.receiver.recv() {
@@ -495,13 +507,20 @@ impl Recorder {
             }
         }
 
-        self.thread.join().unwrap();
-
+        self.thread
+            .join()
+            .map_err(|_| eyre!("recording worker panicked"))?;
+        let result = self
+            .ffmpeg_output
+            .take()
+            .ok_or_else(|| eyre!("missing encoder result"))?;
         if let Some(err) = self.thread_error {
-            error!("recording thread error: {:?}", err);
+            if let Err(encoder) = result {
+                return Err(err.wrap_err(encoder));
+            }
+            return Err(err);
         }
-
-        self.ffmpeg_output.take()
+        Ok(result?)
     }
 
     pub fn reset_opengl(&mut self) {
@@ -576,6 +595,9 @@ fn process_message(
 ) -> eyre::Result<bool> {
     match message {
         MainToThread::Finish => {
+            if let Some(vulkan) = vulkan {
+                unsafe { vulkan.flush_readback(muxer)? };
+            }
             return Ok(true);
         }
         MainToThread::GiveExternalHandles => {
@@ -631,7 +653,11 @@ fn process_message(
         MainToThread::Audio(samples) => {
             let _span = info_span!("audio").entered();
 
-            muxer.write_audio_frame(&samples)?;
+            if let Some(vulkan) = vulkan {
+                vulkan.write_audio(muxer, samples)?;
+            } else {
+                muxer.write_audio_frame(&samples)?;
+            }
         }
     }
 

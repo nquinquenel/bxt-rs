@@ -66,7 +66,7 @@ mod vulkan;
 #[cfg(unix)]
 pub type ExternalObject = std::os::unix::io::RawFd;
 #[cfg(windows)]
-pub type ExternalObject = *mut std::os::raw::c_void;
+pub type ExternalObject = std::os::windows::io::OwnedHandle;
 
 static BXT_CAP_FPS: CVar = CVar::new(
     b"bxt_cap_fps\0",
@@ -200,7 +200,7 @@ pub enum SoundCaptureMode {
 #[allow(clippy::large_enum_variant)]
 enum State {
     Idle,
-    Starting(String),
+    Starting(String, bool),
     Recording(Recorder),
 }
 
@@ -224,6 +224,14 @@ fn cap_start(marker: MainThreadMarker) {
 }
 
 pub fn cap_start_with_filename(marker: MainThreadMarker, filename: String) {
+    start_capture(marker, filename, true);
+}
+
+pub fn cap_start_unique(marker: MainThreadMarker, filename: String) {
+    start_capture(marker, filename, false);
+}
+
+fn start_capture(marker: MainThreadMarker, filename: String, overwrite: bool) {
     if !Capture.is_enabled(marker) {
         return;
     }
@@ -242,7 +250,7 @@ pub fn cap_start_with_filename(marker: MainThreadMarker, filename: String) {
         return;
     }
 
-    *state = State::Starting(filename);
+    *state = State::Starting(filename, overwrite);
 }
 
 static BXT_CAP_STOP: Command = Command::new(
@@ -256,6 +264,10 @@ Stops capturing video.",
 );
 
 pub fn cap_stop(marker: MainThreadMarker) {
+    finish_capture(marker, true);
+}
+
+fn finish_capture(marker: MainThreadMarker, mut complete: bool) {
     unsafe {
         let mut state = STATE.borrow_mut(marker);
         if let State::Recording(ref mut recorder) = *state {
@@ -265,7 +277,10 @@ pub fn cap_stop(marker: MainThreadMarker) {
                     let extra = BXT_CAP_SOUND_EXTRA.as_f32(marker);
                     capture_sound(marker, SoundCaptureMode::Remaining { extra });
                 }
-                Err(err) => error!("{:?}", err),
+                Err(err) => {
+                    complete = false;
+                    error!("{err:?}");
+                }
             }
         }
     }
@@ -273,14 +288,18 @@ pub fn cap_stop(marker: MainThreadMarker) {
     // Couldn't replace above because capture_sound() needs the state in place.
     let old_state = mem::replace(&mut *STATE.borrow_mut(marker), State::Idle);
     let stopped = !matches!(old_state, State::Idle);
-    if let State::Recording(recorder) = old_state {
-        if let Some(ffmpeg_output) = recorder.finish() {
-            let output = ffmpeg_output.trim();
-            if !output.is_empty() {
-                warn!("FFmpeg output:\n{}", output);
-                con_print(marker, &format!("FFmpeg output:\n{output}\n"));
-            }
-        }
+    let result = match old_state {
+        State::Idle => None,
+        State::Starting(..) => Some("Recording cancelled before first frame.".to_owned()),
+        State::Recording(recorder) => Some(match recorder.finish() {
+            Ok(msg) if complete => msg,
+            Ok(_) => "Recording incomplete.".to_owned(),
+            Err(err) => format!("Recording failed: {err:#}"),
+        }),
+    };
+    if let Some(msg) = result {
+        info!("{}", msg.trim());
+        con_print(marker, &format!("{}\n", msg.trim()));
     }
 
     if stopped {
@@ -305,11 +324,13 @@ pub unsafe fn capture_frame(marker: MainThreadMarker) {
     let (width, height) = engine::get_resolution(marker);
 
     // Initialize the recording if needed.
-    if let State::Starting(ref filename) = *state {
+    if let State::Starting(ref filename, overwrite) = *state {
         let fps = BXT_CAP_FPS.as_u64(marker).max(1);
         let slowdown = BXT_CAP_SLOWDOWN.as_f32(marker).max(0.1) as f64;
 
-        let capture_type = if HAVE_REQUIRED_GL_EXTENSIONS.get(marker)
+        let capture_type = if filename.ends_with(".wav") {
+            CaptureType::AudioOnly
+        } else if HAVE_REQUIRED_GL_EXTENSIONS.get(marker)
             && !BXT_CAP_FORCE_FALLBACK.as_bool(marker)
             // Check Vulkan last.
             //
@@ -347,13 +368,20 @@ pub unsafe fn capture_frame(marker: MainThreadMarker) {
             .max(fps as f32)
             .into();
 
+        // S_TransferStereo16 supplies two sample pairs per painted mixer tick.
+        // Silent capture generates samples directly at 22050 Hz.
+        let audio_rate = (*engine::shm.get(marker))
+            .as_ref()
+            .map_or(22050, |shm| shm.speed.saturating_mul(2));
         match Recorder::init(
+            audio_rate,
             width,
             height,
             fps,
             slowdown,
             capture_type,
             filename,
+            overwrite,
             custom_ffmpeg_args,
             sampling_exposure,
             sampling_min_fps,
@@ -383,12 +411,14 @@ pub unsafe fn capture_frame(marker: MainThreadMarker) {
         error!("{:?}", err);
         con_print(marker, "Error during recording, stopping.\n");
         drop(state);
-        cap_stop(marker);
+        finish_capture(marker, false);
         return;
     }
 
     // Check for resolution changes.
-    if recorder.width() != width || recorder.height() != height {
+    if !matches!(recorder.capture_type(), CaptureType::AudioOnly)
+        && (recorder.width() != width || recorder.height() != height)
+    {
         con_print(
             marker,
             &format!(
@@ -400,7 +430,7 @@ pub unsafe fn capture_frame(marker: MainThreadMarker) {
             ),
         );
         drop(state);
-        cap_stop(marker);
+        finish_capture(marker, false);
         return;
     }
 
@@ -409,7 +439,7 @@ pub unsafe fn capture_frame(marker: MainThreadMarker) {
         error!("{:?}", err);
         con_print(marker, "Error during recording, stopping.\n");
         drop(state);
-        cap_stop(marker);
+        finish_capture(marker, false);
     }
 }
 

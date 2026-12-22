@@ -1,5 +1,6 @@
 //! Color conversion and pixel exporting using Vulkan.
 
+use std::cell::{Cell, RefCell};
 use std::ffi::CStr;
 use std::io::Cursor;
 use std::{slice, str};
@@ -12,6 +13,51 @@ use super::muxer::Muxer;
 use super::opengl::Uuids;
 use super::ExternalObject;
 
+struct Readback {
+    command: vk::CommandBuffer,
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    fence: vk::Fence,
+    mapped: *const u8,
+}
+
+// The mapped pointer moves with its owning device to the sole recording worker.
+// Only read it after the corresponding fence has signaled and the cache is invalidated.
+unsafe impl Send for Readback {}
+
+// Until Vulkan is constructed there is no owner to release the raw handles on
+// early return. Each cleanup only captures Copy handles from the current device.
+type Cleanup = Box<dyn FnOnce(&ash::Device)>;
+
+struct Initializing<'a> {
+    device: &'a ash::Device,
+    actions: Vec<Cleanup>,
+}
+
+impl Initializing<'_> {
+    fn defer(&mut self, action: impl FnOnce(&ash::Device) + 'static) {
+        self.actions.push(Box::new(action));
+    }
+
+    fn commit(mut self) {
+        self.actions.clear();
+    }
+}
+
+impl Drop for Initializing<'_> {
+    fn drop(&mut self) {
+        if self.actions.is_empty() {
+            return;
+        }
+        unsafe {
+            let _ = self.device.device_wait_idle();
+        }
+        for action in self.actions.drain(..).rev() {
+            action(self.device);
+        }
+    }
+}
+
 pub struct Vulkan {
     width: u32,
     height: u32,
@@ -21,7 +67,9 @@ pub struct Vulkan {
     command_pool: vk::CommandPool,
     command_buffer_acquire: vk::CommandBuffer,
     fence_acquire: vk::Fence,
-    command_buffer_color_conversion: vk::CommandBuffer,
+    readbacks: [Readback; 2],
+    pending: Cell<Option<(usize, usize)>>,
+    audio: RefCell<Vec<Vec<u8>>>,
     command_buffer_accumulate: vk::CommandBuffer,
     fence_accumulate: vk::Fence,
     queue: vk::Queue,
@@ -41,8 +89,6 @@ pub struct Vulkan {
     external_semaphore_fd: ash::extensions::khr::ExternalSemaphoreFd,
     #[cfg(windows)]
     external_semaphore_win32: ash::extensions::khr::ExternalSemaphoreWin32,
-    buffer: vk::Buffer,
-    buffer_memory: vk::DeviceMemory,
     buffer_color_conversion_output: vk::Buffer,
     buffer_color_conversion_output_memory: vk::DeviceMemory,
     sampler_acquired: vk::Sampler,
@@ -69,9 +115,8 @@ pub struct ExternalHandles {
     pub size: u64,
 }
 
-// Yes, these handles can be sent across threads.
 #[cfg(windows)]
-unsafe impl Send for ExternalHandles {}
+use std::os::windows::io::FromRawHandle;
 
 impl Drop for Vulkan {
     fn drop(&mut self) {
@@ -102,8 +147,12 @@ impl Drop for Vulkan {
                 .free_memory(self.buffer_color_conversion_output_memory, None);
             self.device
                 .destroy_buffer(self.buffer_color_conversion_output, None);
-            self.device.free_memory(self.buffer_memory, None);
-            self.device.destroy_buffer(self.buffer, None);
+            for slot in &self.readbacks {
+                self.device.unmap_memory(slot.memory);
+                self.device.destroy_buffer(slot.buffer, None);
+                self.device.free_memory(slot.memory, None);
+                self.device.destroy_fence(slot.fence, None);
+            }
             self.device.destroy_semaphore(self.semaphore, None);
             self.device
                 .destroy_image_view(self.image_view_acquired, None);
@@ -120,7 +169,8 @@ impl Drop for Vulkan {
                 self.command_pool,
                 &[
                     self.command_buffer_acquire,
-                    self.command_buffer_color_conversion,
+                    self.readbacks[0].command,
+                    self.readbacks[1].command,
                     self.command_buffer_accumulate,
                 ],
             );
@@ -151,7 +201,8 @@ impl Vulkan {
             self.external_memory_win32
                 .get_memory_win32_handle(&create_info)?
         };
-        Ok(memory_handle)
+        // OPAQUE_WIN32 exports an owned NT handle.
+        Ok(unsafe { ExternalObject::from_raw_handle(memory_handle.cast()) })
     }
 
     pub fn image_frame_memory_size(&self) -> u64 {
@@ -188,7 +239,8 @@ impl Vulkan {
             self.external_semaphore_win32
                 .get_semaphore_win32_handle(&create_info)?
         };
-        Ok(semaphore_handle)
+        // OpenGL does not take ownership of Win32 handles.
+        Ok(unsafe { ExternalObject::from_raw_handle(semaphore_handle.cast()) })
     }
 
     #[instrument(skip_all)]
@@ -236,43 +288,28 @@ impl Vulkan {
 
         // Barrier for the acquired buffer image must've been inserted by previous code.
 
-        // Blit image_frame to image_acquired.
-        let image_blit = vk::ImageBlit::builder()
-            .src_subresource(vk::ImageSubresourceLayers {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                layer_count: 1,
-                ..Default::default()
-            })
-            .src_offsets([
-                vk::Offset3D::default(),
-                vk::Offset3D {
-                    x: self.width as i32,
-                    y: self.height as i32,
-                    z: 1,
-                },
-            ])
-            .dst_subresource(vk::ImageSubresourceLayers {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                layer_count: 1,
-                ..Default::default()
-            })
-            .dst_offsets([
-                vk::Offset3D::default(),
-                vk::Offset3D {
-                    x: self.width as i32,
-                    y: self.height as i32,
-                    z: 1,
-                },
-            ]);
-
-        self.device.cmd_blit_image(
+        // Both images are single-sample RGBA8 with identical extents. A copy also
+        // works on compute-only queues, where vkCmdBlitImage is unavailable.
+        let layers = vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            layer_count: 1,
+            ..Default::default()
+        };
+        let region = vk::ImageCopy::builder()
+            .src_subresource(layers)
+            .dst_subresource(layers)
+            .extent(vk::Extent3D {
+                width: self.width,
+                height: self.height,
+                depth: 1,
+            });
+        self.device.cmd_copy_image(
             self.command_buffer_acquire,
             self.image_frame,
             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
             self.image_acquired,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            &[*image_blit],
-            vk::Filter::NEAREST,
+            &[*region],
         );
 
         // Transfer image_frame back to OpenGL.
@@ -324,10 +361,23 @@ impl Vulkan {
         muxer: &mut Muxer,
         frames: usize,
     ) -> eyre::Result<()> {
+        let index = self.pending.get().map_or(0, |(idx, _)| 1 - idx);
+        let slot = &self.readbacks[index];
         let begin_info = vk::CommandBufferBeginInfo::builder()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         self.device
-            .begin_command_buffer(self.command_buffer_color_conversion, &begin_info)?;
+            .begin_command_buffer(slot.command, &begin_info)?;
+        // The intermediate shader output is shared. Finish the previous transfer
+        // read before the next dispatch writes to the same buffer.
+        self.device.cmd_pipeline_barrier(
+            slot.command,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[],
+        );
 
         // Set a barrier for the color conversion stage.
         if self.is_sampling {
@@ -348,7 +398,7 @@ impl Vulkan {
                 });
 
             self.device.cmd_pipeline_barrier(
-                self.command_buffer_color_conversion,
+                slot.command,
                 vk::PipelineStageFlags::COMPUTE_SHADER,
                 vk::PipelineStageFlags::COMPUTE_SHADER,
                 vk::DependencyFlags::empty(),
@@ -374,7 +424,7 @@ impl Vulkan {
                 });
 
             self.device.cmd_pipeline_barrier(
-                self.command_buffer_color_conversion,
+                slot.command,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::COMPUTE_SHADER,
                 vk::DependencyFlags::empty(),
@@ -386,12 +436,12 @@ impl Vulkan {
 
         // Run the color conversion shader.
         self.device.cmd_bind_pipeline(
-            self.command_buffer_color_conversion,
+            slot.command,
             vk::PipelineBindPoint::COMPUTE,
             self.pipeline_color_conversion,
         );
         self.device.cmd_bind_descriptor_sets(
-            self.command_buffer_color_conversion,
+            slot.command,
             vk::PipelineBindPoint::COMPUTE,
             self.pipeline_layout_color_conversion,
             0,
@@ -400,9 +450,10 @@ impl Vulkan {
         );
 
         self.device.cmd_dispatch(
-            self.command_buffer_color_conversion,
-            (self.width + 4 - 1) / 4,
-            (self.height + 4 - 1) / 4,
+            slot.command,
+            // Each 4x4 workgroup converts eight pixels per axis.
+            self.width.div_ceil(8),
+            self.height.div_ceil(8),
             1,
         );
 
@@ -417,7 +468,7 @@ impl Vulkan {
             .size(vk::WHOLE_SIZE);
 
         self.device.cmd_pipeline_barrier(
-            self.command_buffer_color_conversion,
+            slot.command,
             vk::PipelineStageFlags::COMPUTE_SHADER,
             vk::PipelineStageFlags::TRANSFER,
             vk::DependencyFlags::empty(),
@@ -429,9 +480,9 @@ impl Vulkan {
         let buffer_copy =
             vk::BufferCopy::builder().size(self.width as u64 * self.height as u64 / 2 * 3);
         self.device.cmd_copy_buffer(
-            self.command_buffer_color_conversion,
+            slot.command,
             self.buffer_color_conversion_output,
-            self.buffer,
+            slot.buffer,
             &[*buffer_copy],
         );
 
@@ -441,12 +492,12 @@ impl Vulkan {
             .dst_access_mask(vk::AccessFlags::HOST_READ)
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .buffer(self.buffer)
+            .buffer(slot.buffer)
             .offset(0)
             .size(vk::WHOLE_SIZE);
 
         self.device.cmd_pipeline_barrier(
-            self.command_buffer_color_conversion,
+            slot.command,
             vk::PipelineStageFlags::TRANSFER,
             vk::PipelineStageFlags::HOST,
             vk::DependencyFlags::empty(),
@@ -473,7 +524,7 @@ impl Vulkan {
                     layer_count: 1,
                 });
             self.device.cmd_pipeline_barrier(
-                self.command_buffer_color_conversion,
+                slot.command,
                 vk::PipelineStageFlags::COMPUTE_SHADER,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
@@ -484,7 +535,7 @@ impl Vulkan {
 
             // Clear the sampling buffer image.
             self.device.cmd_clear_color_image(
-                self.command_buffer_color_conversion,
+                slot.command,
                 self.image_sample,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 &vk::ClearColorValue::default(),
@@ -515,7 +566,7 @@ impl Vulkan {
                 });
 
             self.device.cmd_pipeline_barrier(
-                self.command_buffer_color_conversion,
+                slot.command,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::COMPUTE_SHADER,
                 vk::DependencyFlags::empty(),
@@ -541,7 +592,7 @@ impl Vulkan {
                     layer_count: 1,
                 });
             self.device.cmd_pipeline_barrier(
-                self.command_buffer_color_conversion,
+                slot.command,
                 vk::PipelineStageFlags::COMPUTE_SHADER,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
@@ -551,53 +602,53 @@ impl Vulkan {
             );
         }
 
+        self.device.end_command_buffer(slot.command)?;
+
+        self.device.reset_fences(&[slot.fence])?;
+        let commands = [slot.command];
+        let submit = vk::SubmitInfo::builder().command_buffers(&commands);
         self.device
-            .end_command_buffer(self.command_buffer_color_conversion)?;
+            .queue_submit(self.queue, &[*submit], slot.fence)?;
 
-        let create_info = vk::FenceCreateInfo::default();
-        let fence = self.device.create_fence(&create_info, None)?;
+        self.flush_readback(muxer)?;
+        self.pending.set(Some((index, frames)));
+        Ok(())
+    }
 
-        let command_buffers = [self.command_buffer_color_conversion];
-        let submit_info = vk::SubmitInfo::builder().command_buffers(&command_buffers);
-        self.device
-            .queue_submit(self.queue, &[*submit_info], fence)?;
+    pub fn write_audio(&self, muxer: &mut Muxer, samples: Vec<u8>) -> eyre::Result<()> {
+        // Keep audio following a delayed frame in its original packet order.
+        if self.pending.get().is_some() {
+            self.audio.borrow_mut().push(samples);
+            if self.audio.borrow().len() >= 64 {
+                unsafe { self.flush_readback(muxer)? };
+            }
+        } else {
+            muxer.write_audio_frame(&samples)?;
+        }
+        Ok(())
+    }
 
+    pub unsafe fn flush_readback(&self, muxer: &mut Muxer) -> eyre::Result<()> {
+        let Some((index, frames)) = self.pending.take() else {
+            return Ok(());
+        };
+        let slot = &self.readbacks[index];
         {
             let _span = info_span!("wait for fence color conversion").entered();
-
-            self.device
-                .wait_for_fences(&[fence], true, u64::max_value())?;
+            self.device.wait_for_fences(&[slot.fence], true, u64::MAX)?;
         }
-
-        let pixels = self.device.map_memory(
-            self.buffer_memory,
-            0,
-            vk::WHOLE_SIZE,
-            vk::MemoryMapFlags::empty(),
-        )?;
-
-        let mapped_memory_range = vk::MappedMemoryRange::builder()
-            .memory(self.buffer_memory)
+        let range = vk::MappedMemoryRange::builder()
+            .memory(slot.memory)
             .size(vk::WHOLE_SIZE);
-        self.device
-            .invalidate_mapped_memory_ranges(&[*mapped_memory_range])?;
-
-        // Save into a file.
-        {
-            let pixels: &[u8] = slice::from_raw_parts(
-                pixels.cast(),
-                self.width as usize * self.height as usize / 2 * 3,
-            );
-
-            for _ in 0..frames {
-                muxer.write_video_frame(pixels)?;
-            }
+        self.device.invalidate_mapped_memory_ranges(&[*range])?;
+        let size = self.width as usize * self.height as usize / 2 * 3;
+        let pixels = slice::from_raw_parts(slot.mapped, size);
+        for _ in 0..frames {
+            muxer.write_video_frame(pixels)?;
         }
-
-        self.device.unmap_memory(self.buffer_memory);
-
-        // Cleanup.
-        self.device.destroy_fence(fence, None);
+        for samples in self.audio.borrow_mut().drain(..) {
+            muxer.write_audio_frame(&samples)?;
+        }
 
         Ok(())
     }
@@ -833,21 +884,26 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
         .enabled_extension_names(&extension_names)
         .push_next(&mut physical_device_8_bit_storage_features);
     let device = unsafe { instance.create_device(physical_device, &create_info, None)? };
+    let mut init = Initializing {
+        device: &device,
+        actions: Vec::new(),
+    };
+    init.defer(|device| unsafe { device.destroy_device(None) });
 
     // Command pool.
     let create_info = vk::CommandPoolCreateInfo::builder()
         .queue_family_index(queue_family_index)
         .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
     let command_pool = unsafe { device.create_command_pool(&create_info, None)? };
+    init.defer(move |device| unsafe { device.destroy_command_pool(command_pool, None) });
 
     // Command buffer.
     let create_info = vk::CommandBufferAllocateInfo::builder()
         .command_pool(command_pool)
         .level(vk::CommandBufferLevel::PRIMARY)
-        .command_buffer_count(3);
+        .command_buffer_count(4);
     let command_buffers = unsafe { device.allocate_command_buffers(&create_info)? };
     let command_buffer_acquire = command_buffers[0];
-    let command_buffer_color_conversion = command_buffers[1];
     let command_buffer_accumulate = command_buffers[2];
 
     // Queue.
@@ -884,6 +940,7 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
         .sharing_mode(vk::SharingMode::EXCLUSIVE)
         .push_next(&mut external_memory_image_create_info);
     let image_frame = unsafe { device.create_image(&create_info, None)? };
+    init.defer(move |device| unsafe { device.destroy_image(image_frame, None) });
 
     let image_frame_memory_requirements =
         unsafe { device.get_image_memory_requirements(image_frame) };
@@ -907,6 +964,7 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
         .push_next(&mut export_memory_allocate_info)
         .push_next(&mut memory_dedicated_allocate_info);
     let image_frame_memory = unsafe { device.allocate_memory(&create_info, None)? };
+    init.defer(move |device| unsafe { device.free_memory(image_frame_memory, None) });
     unsafe { device.bind_image_memory(image_frame, image_frame_memory, 0)? };
 
     // External memory.
@@ -935,6 +993,7 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
         ..Default::default()
     };
     let image_acquired = unsafe { device.create_image(&create_info, None)? };
+    init.defer(move |device| unsafe { device.destroy_image(image_acquired, None) });
 
     let image_acquired_memory_requirements =
         unsafe { device.get_image_memory_requirements(image_acquired) };
@@ -948,6 +1007,7 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
         .allocation_size(image_acquired_memory_requirements.size)
         .memory_type_index(image_acquired_memory_type_index);
     let image_acquired_memory = unsafe { device.allocate_memory(&create_info, None)? };
+    init.defer(move |device| unsafe { device.free_memory(image_acquired_memory, None) });
     unsafe { device.bind_image_memory(image_acquired, image_acquired_memory, 0)? };
 
     // Sampler for the image for the acquired frame buffer.
@@ -957,6 +1017,7 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
         .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
         .unnormalized_coordinates(true);
     let sampler_acquired = unsafe { device.create_sampler(&create_info, None)? };
+    init.defer(move |device| unsafe { device.destroy_sampler(sampler_acquired, None) });
 
     // Image view for the image for the acquired frame buffer.
     let create_info = vk::ImageViewCreateInfo::builder()
@@ -971,63 +1032,84 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
             layer_count: 1,
         });
     let image_view_acquired = unsafe { device.create_image_view(&create_info, None)? };
+    init.defer(move |device| unsafe { device.destroy_image_view(image_view_acquired, None) });
 
-    // Image for the sampling buffer.
-    let create_info = vk::ImageCreateInfo {
-        image_type: vk::ImageType::TYPE_2D,
-        format: vk::Format::R16G16B16A16_UNORM,
-        extent: vk::Extent3D {
-            width,
-            height,
-            depth: 1,
-        },
-        mip_levels: 1,
-        array_layers: 1,
-        samples: vk::SampleCountFlags::TYPE_1,
-        tiling: vk::ImageTiling::OPTIMAL,
-        usage: vk::ImageUsageFlags::STORAGE // For updating during the sampling stage.
+    let (image_sample, image_sample_memory, sampler_sample, image_view_sample) = if is_sampling {
+        // Image for the sampling buffer.
+        let create_info = vk::ImageCreateInfo {
+            image_type: vk::ImageType::TYPE_2D,
+            format: vk::Format::R16G16B16A16_UNORM,
+            extent: vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            },
+            mip_levels: 1,
+            array_layers: 1,
+            samples: vk::SampleCountFlags::TYPE_1,
+            tiling: vk::ImageTiling::OPTIMAL,
+            usage: vk::ImageUsageFlags::STORAGE // For updating during the sampling stage.
             | vk::ImageUsageFlags::TRANSFER_DST // For clearing.
             | vk::ImageUsageFlags::SAMPLED, // For reading during YUV conversion.
-        sharing_mode: vk::SharingMode::EXCLUSIVE,
-        ..Default::default()
+            sharing_mode: vk::SharingMode::EXCLUSIVE,
+            ..Default::default()
+        };
+        let image_sample = unsafe { device.create_image(&create_info, None)? };
+        init.defer(move |device| unsafe { device.destroy_image(image_sample, None) });
+
+        let image_sample_memory_requirements =
+            unsafe { device.get_image_memory_requirements(image_sample) };
+        let image_sample_memory_type_index = find_memorytype_index(
+            &image_sample_memory_requirements,
+            &memory_properties,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )
+        .ok_or_else(|| eyre!("couldn't find image_sample memory type"))?;
+        let create_info = vk::MemoryAllocateInfo::builder()
+            .allocation_size(image_sample_memory_requirements.size)
+            .memory_type_index(image_sample_memory_type_index);
+        let image_sample_memory = unsafe { device.allocate_memory(&create_info, None)? };
+        init.defer(move |device| unsafe { device.free_memory(image_sample_memory, None) });
+        unsafe { device.bind_image_memory(image_sample, image_sample_memory, 0)? };
+
+        // Sampler for the image for the sampling buffer.
+        let create_info = vk::SamplerCreateInfo::builder()
+            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .unnormalized_coordinates(true);
+        let sampler_sample = unsafe { device.create_sampler(&create_info, None)? };
+        init.defer(move |device| unsafe { device.destroy_sampler(sampler_sample, None) });
+
+        // Image view for the image for the sampling buffer.
+        let create_info = vk::ImageViewCreateInfo::builder()
+            .image(image_sample)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(vk::Format::R16G16B16A16_UNORM)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        let image_view_sample = unsafe { device.create_image_view(&create_info, None)? };
+        init.defer(move |device| unsafe { device.destroy_image_view(image_view_sample, None) });
+
+        (
+            image_sample,
+            image_sample_memory,
+            sampler_sample,
+            image_view_sample,
+        )
+    } else {
+        (
+            vk::Image::null(),
+            vk::DeviceMemory::null(),
+            vk::Sampler::null(),
+            vk::ImageView::null(),
+        )
     };
-    let image_sample = unsafe { device.create_image(&create_info, None)? };
-
-    let image_sample_memory_requirements =
-        unsafe { device.get_image_memory_requirements(image_sample) };
-    let image_sample_memory_type_index = find_memorytype_index(
-        &image_sample_memory_requirements,
-        &memory_properties,
-        vk::MemoryPropertyFlags::DEVICE_LOCAL,
-    )
-    .ok_or_else(|| eyre!("couldn't find image_sample memory type"))?;
-    let create_info = vk::MemoryAllocateInfo::builder()
-        .allocation_size(image_sample_memory_requirements.size)
-        .memory_type_index(image_sample_memory_type_index);
-    let image_sample_memory = unsafe { device.allocate_memory(&create_info, None)? };
-    unsafe { device.bind_image_memory(image_sample, image_sample_memory, 0)? };
-
-    // Sampler for the image for the sampling buffer.
-    let create_info = vk::SamplerCreateInfo::builder()
-        .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-        .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-        .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-        .unnormalized_coordinates(true);
-    let sampler_sample = unsafe { device.create_sampler(&create_info, None)? };
-
-    // Image view for the image for the sampling buffer.
-    let create_info = vk::ImageViewCreateInfo::builder()
-        .image(image_sample)
-        .view_type(vk::ImageViewType::TYPE_2D)
-        .format(vk::Format::R16G16B16A16_UNORM)
-        .subresource_range(vk::ImageSubresourceRange {
-            aspect_mask: vk::ImageAspectFlags::COLOR,
-            base_mip_level: 0,
-            level_count: 1,
-            base_array_layer: 0,
-            layer_count: 1,
-        });
-    let image_view_sample = unsafe { device.create_image_view(&create_info, None)? };
 
     // Semaphore.
     #[cfg(unix)]
@@ -1039,6 +1121,7 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
     let create_info =
         vk::SemaphoreCreateInfo::builder().push_next(&mut export_semaphore_create_info);
     let semaphore = unsafe { device.create_semaphore(&create_info, None)? };
+    init.defer(move |device| unsafe { device.destroy_semaphore(semaphore, None) });
 
     // Export semaphore.
     #[cfg(unix)]
@@ -1053,6 +1136,9 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
         .usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC)
         .sharing_mode(vk::SharingMode::EXCLUSIVE);
     let buffer_color_conversion_output = unsafe { device.create_buffer(&create_info, None)? };
+    init.defer(move |device| unsafe {
+        device.destroy_buffer(buffer_color_conversion_output, None)
+    });
 
     let buffer_color_conversion_output_memory_requirements =
         unsafe { device.get_buffer_memory_requirements(buffer_color_conversion_output) };
@@ -1067,6 +1153,9 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
         .memory_type_index(buffer_color_conversion_output_memory_type_index);
     let buffer_color_conversion_output_memory =
         unsafe { device.allocate_memory(&create_info, None)? };
+    init.defer(move |device| unsafe {
+        device.free_memory(buffer_color_conversion_output_memory, None)
+    });
     unsafe {
         device.bind_buffer_memory(
             buffer_color_conversion_output,
@@ -1075,25 +1164,48 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
         )?
     };
 
-    // Buffer for reading image pixels.
-    let create_info = vk::BufferCreateInfo::builder()
-        .size(width as u64 * height as u64 / 2 * 3) // Full-res Y + quarter-res U, V.
-        .usage(vk::BufferUsageFlags::TRANSFER_DST)
-        .sharing_mode(vk::SharingMode::EXCLUSIVE);
-    let buffer = unsafe { device.create_buffer(&create_info, None)? };
+    // Each staging slot stays mapped until the recording worker shuts down.
+    let mut new_slot = |command| -> eyre::Result<Readback> {
+        let create_info = vk::BufferCreateInfo::builder()
+            .size(width as u64 * height as u64 / 2 * 3) // Full-res Y + quarter-res U, V.
+            .usage(vk::BufferUsageFlags::TRANSFER_DST)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let buffer = unsafe { device.create_buffer(&create_info, None)? };
+        init.defer(move |device| unsafe { device.destroy_buffer(buffer, None) });
 
-    let buffer_memory_requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
-    let buffer_memory_type_index = find_memorytype_index(
-        &buffer_memory_requirements,
-        &memory_properties,
-        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_CACHED,
-    )
-    .ok_or_else(|| eyre!("couldn't find buffer memory type"))?;
-    let create_info = vk::MemoryAllocateInfo::builder()
-        .allocation_size(buffer_memory_requirements.size)
-        .memory_type_index(buffer_memory_type_index);
-    let buffer_memory = unsafe { device.allocate_memory(&create_info, None)? };
-    unsafe { device.bind_buffer_memory(buffer, buffer_memory, 0)? };
+        let buffer_memory_requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
+        let buffer_memory_type_index = find_memorytype_index(
+            &buffer_memory_requirements,
+            &memory_properties,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_CACHED,
+        )
+        .ok_or_else(|| eyre!("couldn't find buffer memory type"))?;
+        let create_info = vk::MemoryAllocateInfo::builder()
+            .allocation_size(buffer_memory_requirements.size)
+            .memory_type_index(buffer_memory_type_index);
+        let buffer_memory = unsafe { device.allocate_memory(&create_info, None)? };
+        init.defer(move |device| unsafe { device.free_memory(buffer_memory, None) });
+        unsafe { device.bind_buffer_memory(buffer, buffer_memory, 0)? };
+        let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None)? };
+        init.defer(move |device| unsafe { device.destroy_fence(fence, None) });
+        let mapped = unsafe {
+            device.map_memory(
+                buffer_memory,
+                0,
+                vk::WHOLE_SIZE,
+                vk::MemoryMapFlags::empty(),
+            )?
+        };
+        init.defer(move |device| unsafe { device.unmap_memory(buffer_memory) });
+        Ok(Readback {
+            command,
+            buffer,
+            memory: buffer_memory,
+            fence,
+            mapped: mapped.cast(),
+        })
+    };
+    let readbacks = [new_slot(command_buffers[1])?, new_slot(command_buffers[3])?];
 
     // Descriptor set layout for the color conversion shader.
     let bindings = [
@@ -1113,25 +1225,37 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
     let create_info = vk::DescriptorSetLayoutCreateInfo::builder().bindings(&bindings);
     let descriptor_set_layout_color_conversion =
         unsafe { device.create_descriptor_set_layout(&create_info, None)? };
+    init.defer(move |device| unsafe {
+        device.destroy_descriptor_set_layout(descriptor_set_layout_color_conversion, None)
+    });
 
-    // Descriptor set layout for the accumulation shader.
-    let bindings = [
-        vk::DescriptorSetLayoutBinding::builder()
-            .binding(0)
-            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-            .descriptor_count(1)
-            .stage_flags(vk::ShaderStageFlags::COMPUTE)
-            .build(),
-        vk::DescriptorSetLayoutBinding::builder()
-            .binding(1)
-            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-            .descriptor_count(1)
-            .stage_flags(vk::ShaderStageFlags::COMPUTE)
-            .build(),
-    ];
-    let create_info = vk::DescriptorSetLayoutCreateInfo::builder().bindings(&bindings);
-    let descriptor_set_layout_accumulate =
-        unsafe { device.create_descriptor_set_layout(&create_info, None)? };
+    let descriptor_set_layout_accumulate = if is_sampling {
+        // Descriptor set layout for the accumulation shader.
+        let bindings = [
+            vk::DescriptorSetLayoutBinding::builder()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                .build(),
+            vk::DescriptorSetLayoutBinding::builder()
+                .binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                .build(),
+        ];
+        let create_info = vk::DescriptorSetLayoutCreateInfo::builder().bindings(&bindings);
+        let descriptor_set_layout_accumulate =
+            unsafe { device.create_descriptor_set_layout(&create_info, None)? };
+        init.defer(move |device| unsafe {
+            device.destroy_descriptor_set_layout(descriptor_set_layout_accumulate, None)
+        });
+
+        descriptor_set_layout_accumulate
+    } else {
+        vk::DescriptorSetLayout::null()
+    };
 
     // Descriptor pool.
     let create_info = vk::DescriptorPoolCreateInfo::builder()
@@ -1151,6 +1275,7 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
             },
         ]);
     let descriptor_pool = unsafe { device.create_descriptor_pool(&create_info, None)? };
+    init.defer(move |device| unsafe { device.destroy_descriptor_pool(descriptor_pool, None) });
 
     // Descriptor set.
     let set_layouts = [
@@ -1159,10 +1284,10 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
     ];
     let create_info = vk::DescriptorSetAllocateInfo::builder()
         .descriptor_pool(descriptor_pool)
-        .set_layouts(&set_layouts);
+        .set_layouts(&set_layouts[..if is_sampling { 2 } else { 1 }]);
     let descriptor_sets = unsafe { device.allocate_descriptor_sets(&create_info)? };
     let descriptor_set_color_conversion = descriptor_sets[0];
-    let descriptor_set_accumulate = descriptor_sets[1];
+    let descriptor_set_accumulate = descriptor_sets.get(1).copied().unwrap_or_default();
 
     let image_info = if is_sampling {
         vk::DescriptorImageInfo::builder()
@@ -1193,30 +1318,32 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
         .buffer_info(&buffer_info);
     unsafe { device.update_descriptor_sets(&[*image_descriptor_set, *buffer_descriptor_set], &[]) };
 
-    let image_info = vk::DescriptorImageInfo::builder()
-        .image_view(image_view_acquired)
-        .image_layout(vk::ImageLayout::GENERAL);
-    let image_info = [*image_info];
-    let image_acquired_descriptor_set = vk::WriteDescriptorSet::builder()
-        .dst_set(descriptor_set_accumulate)
-        .dst_binding(0)
-        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-        .image_info(&image_info);
-    let image_info = vk::DescriptorImageInfo::builder()
-        .image_view(image_view_sample)
-        .image_layout(vk::ImageLayout::GENERAL);
-    let image_info = [*image_info];
-    let image_sample_descriptor_set = vk::WriteDescriptorSet::builder()
-        .dst_set(descriptor_set_accumulate)
-        .dst_binding(1)
-        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-        .image_info(&image_info);
-    unsafe {
-        device.update_descriptor_sets(
-            &[*image_acquired_descriptor_set, *image_sample_descriptor_set],
-            &[],
-        )
-    };
+    if is_sampling {
+        let image_info = vk::DescriptorImageInfo::builder()
+            .image_view(image_view_acquired)
+            .image_layout(vk::ImageLayout::GENERAL);
+        let image_info = [*image_info];
+        let image_acquired_descriptor_set = vk::WriteDescriptorSet::builder()
+            .dst_set(descriptor_set_accumulate)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+            .image_info(&image_info);
+        let image_info = vk::DescriptorImageInfo::builder()
+            .image_view(image_view_sample)
+            .image_layout(vk::ImageLayout::GENERAL);
+        let image_info = [*image_info];
+        let image_sample_descriptor_set = vk::WriteDescriptorSet::builder()
+            .dst_set(descriptor_set_accumulate)
+            .dst_binding(1)
+            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+            .image_info(&image_info);
+        unsafe {
+            device.update_descriptor_sets(
+                &[*image_acquired_descriptor_set, *image_sample_descriptor_set],
+                &[],
+            )
+        };
+    }
 
     // Shader (color conversion).
     let shader_code = include_bytes!("color_conversion.spv");
@@ -1225,12 +1352,18 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
     let create_info = vk::ShaderModuleCreateInfo::builder().code(&shader_code);
     let shader_module_color_conversion =
         unsafe { device.create_shader_module(&create_info, None)? };
+    init.defer(move |device| unsafe {
+        device.destroy_shader_module(shader_module_color_conversion, None)
+    });
 
     // Pipeline (color conversion).
     let set_layouts = [descriptor_set_layout_color_conversion];
     let create_info = vk::PipelineLayoutCreateInfo::builder().set_layouts(&set_layouts);
     let pipeline_layout_color_conversion =
         unsafe { device.create_pipeline_layout(&create_info, None)? };
+    init.defer(move |device| unsafe {
+        device.destroy_pipeline_layout(pipeline_layout_color_conversion, None)
+    });
 
     let name = b"main\0";
     let name = unsafe { CStr::from_ptr(name.as_ptr().cast()) };
@@ -1246,39 +1379,63 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
             .create_compute_pipelines(vk::PipelineCache::null(), &[*create_info], None)
             .map_err(|(_, err)| err)?[0]
     };
+    init.defer(move |device| unsafe { device.destroy_pipeline(pipeline_color_conversion, None) });
 
-    // Shader (accumulate).
-    let shader_code = include_bytes!("accumulate.spv");
-    let shader_code = read_spv(&mut Cursor::new(&shader_code[..]))?;
+    let (shader_module_accumulate, pipeline_layout_accumulate, pipeline_accumulate) = if is_sampling
+    {
+        // Shader (accumulate).
+        let shader_code = include_bytes!("accumulate.spv");
+        let shader_code = read_spv(&mut Cursor::new(&shader_code[..]))?;
 
-    let create_info = vk::ShaderModuleCreateInfo::builder().code(&shader_code);
-    let shader_module_accumulate = unsafe { device.create_shader_module(&create_info, None)? };
+        let create_info = vk::ShaderModuleCreateInfo::builder().code(&shader_code);
+        let shader_module_accumulate = unsafe { device.create_shader_module(&create_info, None)? };
+        init.defer(move |device| unsafe {
+            device.destroy_shader_module(shader_module_accumulate, None)
+        });
 
-    // Pipeline (accumulate).
-    let set_layouts = [descriptor_set_layout_accumulate];
-    let push_constant_ranges = [vk::PushConstantRange::builder()
-        .offset(0)
-        .size(std::mem::size_of::<f32>() as u32)
-        .stage_flags(vk::ShaderStageFlags::COMPUTE)
-        .build()];
-    let create_info = vk::PipelineLayoutCreateInfo::builder()
-        .set_layouts(&set_layouts)
-        .push_constant_ranges(&push_constant_ranges);
-    let pipeline_layout_accumulate = unsafe { device.create_pipeline_layout(&create_info, None)? };
+        // Pipeline (accumulate).
+        let set_layouts = [descriptor_set_layout_accumulate];
+        let push_constant_ranges = [vk::PushConstantRange::builder()
+            .offset(0)
+            .size(std::mem::size_of::<f32>() as u32)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .build()];
+        let create_info = vk::PipelineLayoutCreateInfo::builder()
+            .set_layouts(&set_layouts)
+            .push_constant_ranges(&push_constant_ranges);
+        let pipeline_layout_accumulate =
+            unsafe { device.create_pipeline_layout(&create_info, None)? };
+        init.defer(move |device| unsafe {
+            device.destroy_pipeline_layout(pipeline_layout_accumulate, None)
+        });
 
-    let name = b"main\0";
-    let name = unsafe { CStr::from_ptr(name.as_ptr().cast()) };
-    let stage = vk::PipelineShaderStageCreateInfo::builder()
-        .stage(vk::ShaderStageFlags::COMPUTE)
-        .module(shader_module_accumulate)
-        .name(name);
-    let create_info = vk::ComputePipelineCreateInfo::builder()
-        .stage(*stage)
-        .layout(pipeline_layout_accumulate);
-    let pipeline_accumulate = unsafe {
-        device
-            .create_compute_pipelines(vk::PipelineCache::null(), &[*create_info], None)
-            .map_err(|(_, err)| err)?[0]
+        let name = b"main\0";
+        let name = unsafe { CStr::from_ptr(name.as_ptr().cast()) };
+        let stage = vk::PipelineShaderStageCreateInfo::builder()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(shader_module_accumulate)
+            .name(name);
+        let create_info = vk::ComputePipelineCreateInfo::builder()
+            .stage(*stage)
+            .layout(pipeline_layout_accumulate);
+        let pipeline_accumulate = unsafe {
+            device
+                .create_compute_pipelines(vk::PipelineCache::null(), &[*create_info], None)
+                .map_err(|(_, err)| err)?[0]
+        };
+        init.defer(move |device| unsafe { device.destroy_pipeline(pipeline_accumulate, None) });
+
+        (
+            shader_module_accumulate,
+            pipeline_layout_accumulate,
+            pipeline_accumulate,
+        )
+    } else {
+        (
+            vk::ShaderModule::null(),
+            vk::PipelineLayout::null(),
+            vk::Pipeline::null(),
+        )
     };
 
     // Release image for the OpenGL frame and signal semaphore.
@@ -1336,6 +1493,11 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
             layer_count: 1,
         });
 
+    let barriers = [
+        *image_frame_memory_barrier,
+        *image_acquired_memory_barrier,
+        *image_sample_memory_barrier,
+    ];
     unsafe {
         device.cmd_pipeline_barrier(
             command_buffer_acquire,
@@ -1344,64 +1506,62 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
             vk::DependencyFlags::empty(),
             &[],
             &[],
-            &[
-                *image_frame_memory_barrier,
-                *image_acquired_memory_barrier,
-                *image_sample_memory_barrier,
-            ],
+            &barriers[..if is_sampling { 3 } else { 2 }],
         )
     };
 
-    // Clear the sampling buffer image.
-    unsafe {
-        device.cmd_clear_color_image(
-            command_buffer_acquire,
-            image_sample,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            &vk::ClearColorValue::default(),
-            &[vk::ImageSubresourceRange {
+    if is_sampling {
+        // Clear the sampling buffer image.
+        unsafe {
+            device.cmd_clear_color_image(
+                command_buffer_acquire,
+                image_sample,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &vk::ClearColorValue::default(),
+                &[vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                }],
+            )
+        };
+
+        // Transition the sampling buffer image to the correct layout (for accumulation).
+        let image_sample_memory_barrier = vk::ImageMemoryBarrier::builder()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
+            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .new_layout(vk::ImageLayout::GENERAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image_sample)
+            .subresource_range(vk::ImageSubresourceRange {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
                 base_mip_level: 0,
                 level_count: 1,
                 base_array_layer: 0,
                 layer_count: 1,
-            }],
-        )
-    };
+            });
 
-    // Transition the sampling buffer image to the correct layout (for accumulation).
-    let image_sample_memory_barrier = vk::ImageMemoryBarrier::builder()
-        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-        .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
-        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-        .new_layout(vk::ImageLayout::GENERAL)
-        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-        .image(image_sample)
-        .subresource_range(vk::ImageSubresourceRange {
-            aspect_mask: vk::ImageAspectFlags::COLOR,
-            base_mip_level: 0,
-            level_count: 1,
-            base_array_layer: 0,
-            layer_count: 1,
-        });
-
-    unsafe {
-        device.cmd_pipeline_barrier(
-            command_buffer_acquire,
-            vk::PipelineStageFlags::TRANSFER,
-            vk::PipelineStageFlags::COMPUTE_SHADER,
-            vk::DependencyFlags::empty(),
-            &[],
-            &[],
-            &[*image_sample_memory_barrier],
-        )
-    };
-
+        unsafe {
+            device.cmd_pipeline_barrier(
+                command_buffer_acquire,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[*image_sample_memory_barrier],
+            )
+        };
+    }
     unsafe { device.end_command_buffer(command_buffer_acquire)? };
 
     let create_info = vk::FenceCreateInfo::default();
     let fence_acquire = unsafe { device.create_fence(&create_info, None)? };
+    init.defer(move |device| unsafe { device.destroy_fence(fence_acquire, None) });
 
     let command_buffers = [command_buffer_acquire];
     let semaphores = [semaphore];
@@ -1418,7 +1578,9 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
 
     let create_info = vk::FenceCreateInfo::builder().flags(vk::FenceCreateFlags::SIGNALED);
     let fence_accumulate = unsafe { device.create_fence(&create_info, None)? };
+    init.defer(move |device| unsafe { device.destroy_fence(fence_accumulate, None) });
 
+    init.commit();
     Ok(Vulkan {
         width,
         height,
@@ -1430,7 +1592,9 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
         fence_acquire,
         command_buffer_accumulate,
         fence_accumulate,
-        command_buffer_color_conversion,
+        readbacks,
+        pending: Cell::new(None),
+        audio: RefCell::new(Vec::new()),
         queue,
         image_frame,
         image_frame_memory,
@@ -1454,8 +1618,6 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
         external_semaphore_win32,
         buffer_color_conversion_output,
         buffer_color_conversion_output_memory,
-        buffer,
-        buffer_memory,
         descriptor_set_layout_color_conversion,
         descriptor_set_layout_accumulate,
         descriptor_pool,
