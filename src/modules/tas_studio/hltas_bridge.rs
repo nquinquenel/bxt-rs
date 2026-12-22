@@ -1,7 +1,7 @@
 //! Bridging to a `.hltas` on disk.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -22,7 +22,7 @@ pub struct Bridge {
 }
 
 enum Request {
-    Stop,
+    Stop(Option<HLTAS>),
     Write(HLTAS),
 }
 
@@ -78,39 +78,36 @@ fn write_thread(
 
     let mut request = lock.lock().unwrap();
     loop {
-        match request.take() {
+        let (script, stop) = match request.take() {
             None => {
                 request = cvar.wait(request).unwrap();
+                continue;
             }
-            Some(Request::Stop) => break,
-            Some(Request::Write(script)) => {
-                drop(request);
+            Some(Request::Stop(None)) => break,
+            Some(Request::Stop(Some(script))) => (script, true),
+            Some(Request::Write(script)) => (script, false),
+        };
+        drop(request);
 
-                let file = match File::create(&tmp_path) {
-                    Ok(file) => file,
-                    Err(err) => {
-                        warn!("Error opening temp bridged .hltas: {err:?}");
-                        return;
-                    }
-                };
-
-                if let Err(err) = script.to_writer(file) {
-                    warn!("Error writing updated .hltas to temp file: {err:?}");
-                }
-
-                // Set ignore_next right before renaming. If we set it earlier, then with larger
-                // scripts it's very easy to make two write requests in quick succession which will
-                // be detected by the filesystem watcher, but only one of them will be ignored,
-                // instead of both of them.
-                ignore_next.store(true, Ordering::SeqCst);
-
-                if let Err(err) = fs::rename(&tmp_path, &path) {
-                    warn!("Error renaming temp .hltas to bridged file: {err:?}");
-                }
-
-                request = lock.lock().unwrap();
+        let write = || -> eyre::Result<()> {
+            let mut file = File::create(&tmp_path)?;
+            script.to_writer(&mut file)?;
+            file.flush()?;
+            drop(file);
+            ignore_next.store(true, Ordering::SeqCst);
+            if let Err(err) = fs::rename(&tmp_path, &path) {
+                ignore_next.store(false, Ordering::SeqCst);
+                return Err(err.into());
             }
+            Ok(())
+        };
+        if let Err(err) = write() {
+            warn!("Error updating bridged .hltas: {err:?}");
         }
+        if stop {
+            break;
+        }
+        request = lock.lock().unwrap();
     }
 }
 
@@ -207,7 +204,11 @@ impl Drop for Bridge {
         let (lock, cvar) = &*self.cvar_pair;
         {
             let mut request = lock.lock().unwrap();
-            *request = Some(Request::Stop);
+            let pending = match request.take() {
+                Some(Request::Write(script)) => Some(script),
+                _ => None,
+            };
+            *request = Some(Request::Stop(pending));
             cvar.notify_one();
         }
 
