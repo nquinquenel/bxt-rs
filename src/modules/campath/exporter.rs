@@ -1,5 +1,5 @@
-use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
+use std::path::Path;
 
 use super::camio::{CamIO, ViewInfoCamIO};
 use super::common::ViewInfo;
@@ -63,21 +63,44 @@ DATA
         )
     }
 
-    pub fn write(&self) {
-        let file = OpenOptions::new()
-            .create(true)
+    pub fn write(&self) -> std::io::Result<()> {
+        let path = Path::new(&self.filename);
+        // One active export per process. Never overwrite another writer's temporary file.
+        let tmp = path.with_extension(format!("cam.{}.tmp", std::process::id()));
+        let file = std::fs::OpenOptions::new()
             .write(true)
-            .open(self.filename.clone())
-            .expect("Error: Cannot create .cam motion file.");
-        let mut file = BufWriter::new(file);
-
-        file.write_all(self.header().as_bytes())
-            .expect("Error: Cannot write motion into buffer.");
-        for idx in 0..self.data.campaths.len() {
-            file.write_all(self.entry_to_string(idx).as_bytes())
-                .expect("Error: Cannot write motion into buffer.");
+            .create_new(true)
+            .open(&tmp)?;
+        let result = (|| {
+            let mut writer = BufWriter::new(file);
+            writer.write_all(self.header().as_bytes())?;
+            for idx in 0..self.data.campaths.len() {
+                writer.write_all(self.entry_to_string(idx).as_bytes())?;
+            }
+            writer.flush()?;
+            drop(writer);
+            std::fs::rename(&tmp, path)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(tmp);
         }
-        file.flush()
-            .expect("Error: Cannot write motion into .cam file.");
+        result
     }
+}
+
+#[test]
+fn shorter_export_replaces_all_rows() {
+    let dir = std::env::temp_dir().join(format!("bxt-cam-test-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("test.cam");
+    let mut export = Exporter::new(path.to_str().unwrap().into());
+    export.append_entry(0., glam::Vec3::ZERO, glam::Vec3::ZERO, 90.);
+    let short = export.clone();
+    export.append_entry(1., glam::Vec3::ZERO, glam::Vec3::ZERO, 90.);
+    export.write().unwrap();
+    short.write().unwrap();
+    let data = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+    assert_eq!(data, short.header() + short.entry_to_string(0).as_str());
 }
