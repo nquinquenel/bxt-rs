@@ -741,6 +741,147 @@ impl Vulkan {
     }
 }
 
+// Restrict tracking to the construction phase. Views and pipelines are destroyed
+// before their dependencies. Bound memory is freed after the objects using it.
+// The command and descriptor pools own their command buffers and descriptor sets.
+type Cleanup = Box<dyn FnOnce(&ash::Device)>;
+
+struct Initializing<'a> {
+    device: &'a ash::Device,
+    objects: Vec<Cleanup>,
+    allocations: Vec<vk::DeviceMemory>,
+    committed: bool,
+}
+
+impl std::ops::Deref for Initializing<'_> {
+    type Target = ash::Device;
+    fn deref(&self) -> &Self::Target {
+        self.device
+    }
+}
+
+// Mirror the ash constructors used below so optional resources are registered
+// precisely when they are created. All allocations here use the default allocator.
+macro_rules! tracked {
+    ($create:ident, $info:ident, $handle:ident, $destroy:ident) => {
+        unsafe fn $create(
+            &mut self,
+            info: &vk::$info,
+            allocator: Option<&vk::AllocationCallbacks>,
+        ) -> Result<vk::$handle, vk::Result> {
+            debug_assert!(allocator.is_none());
+            let handle = self.device.$create(info, allocator)?;
+            self.objects.push(Box::new(move |device| unsafe {
+                device.$destroy(handle, None)
+            }));
+            Ok(handle)
+        }
+    };
+}
+
+impl Initializing<'_> {
+    tracked!(
+        create_command_pool,
+        CommandPoolCreateInfo,
+        CommandPool,
+        destroy_command_pool
+    );
+    tracked!(create_image, ImageCreateInfo, Image, destroy_image);
+    tracked!(
+        create_image_view,
+        ImageViewCreateInfo,
+        ImageView,
+        destroy_image_view
+    );
+    tracked!(create_sampler, SamplerCreateInfo, Sampler, destroy_sampler);
+    tracked!(
+        create_semaphore,
+        SemaphoreCreateInfo,
+        Semaphore,
+        destroy_semaphore
+    );
+    tracked!(create_buffer, BufferCreateInfo, Buffer, destroy_buffer);
+    tracked!(
+        create_descriptor_set_layout,
+        DescriptorSetLayoutCreateInfo,
+        DescriptorSetLayout,
+        destroy_descriptor_set_layout
+    );
+    tracked!(
+        create_descriptor_pool,
+        DescriptorPoolCreateInfo,
+        DescriptorPool,
+        destroy_descriptor_pool
+    );
+    tracked!(
+        create_shader_module,
+        ShaderModuleCreateInfo,
+        ShaderModule,
+        destroy_shader_module
+    );
+    tracked!(
+        create_pipeline_layout,
+        PipelineLayoutCreateInfo,
+        PipelineLayout,
+        destroy_pipeline_layout
+    );
+    tracked!(create_fence, FenceCreateInfo, Fence, destroy_fence);
+
+    unsafe fn allocate_memory(
+        &mut self,
+        info: &vk::MemoryAllocateInfo,
+        allocator: Option<&vk::AllocationCallbacks>,
+    ) -> Result<vk::DeviceMemory, vk::Result> {
+        debug_assert!(allocator.is_none());
+        let memory = self.device.allocate_memory(info, allocator)?;
+        self.allocations.push(memory);
+        Ok(memory)
+    }
+
+    unsafe fn create_compute_pipelines(
+        &mut self,
+        cache: vk::PipelineCache,
+        info: &[vk::ComputePipelineCreateInfo],
+        allocator: Option<&vk::AllocationCallbacks>,
+    ) -> Result<Vec<vk::Pipeline>, (Vec<vk::Pipeline>, vk::Result)> {
+        debug_assert!(allocator.is_none());
+        let result = self.device.create_compute_pipelines(cache, info, allocator);
+        let handles = match &result {
+            Ok(handles) | Err((handles, _)) => handles,
+        };
+        for &handle in handles {
+            if handle != vk::Pipeline::null() {
+                self.objects.push(Box::new(move |device| unsafe {
+                    device.destroy_pipeline(handle, None)
+                }));
+            }
+        }
+        result
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for Initializing<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            for destroy in self.objects.drain(..).rev() {
+                destroy(self.device);
+            }
+            for memory in self.allocations.drain(..).rev() {
+                self.device.free_memory(memory, None);
+            }
+            self.device.destroy_device(None);
+        }
+    }
+}
+
 #[instrument(name = "vulkan::init", skip(uuids))]
 pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::Result<Vulkan> {
     // TODO: handle weird resolutions.
@@ -832,7 +973,13 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
         .queue_create_infos(&queue_create_infos)
         .enabled_extension_names(&extension_names)
         .push_next(&mut physical_device_8_bit_storage_features);
-    let device = unsafe { instance.create_device(physical_device, &create_info, None)? };
+    let raw_device = unsafe { instance.create_device(physical_device, &create_info, None)? };
+    let mut device = Initializing {
+        device: &raw_device,
+        objects: Vec::new(),
+        allocations: Vec::new(),
+        committed: false,
+    };
 
     // Command pool.
     let create_info = vk::CommandPoolCreateInfo::builder()
@@ -1419,6 +1566,8 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
     let create_info = vk::FenceCreateInfo::builder().flags(vk::FenceCreateFlags::SIGNALED);
     let fence_accumulate = unsafe { device.create_fence(&create_info, None)? };
 
+    device.commit();
+    let device = raw_device;
     Ok(Vulkan {
         width,
         height,
