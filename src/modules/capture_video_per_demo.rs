@@ -109,6 +109,10 @@ fn cap_separate_start_with_dir(marker: MainThreadMarker, target_dir: PathBuf) {
 }
 
 fn maybe_start_capture(marker: MainThreadMarker) {
+    // A name alone is not evidence that playdemo succeeded.
+    if unsafe { (*engine::cls_demos.get(marker)).demoplayback } == 0 {
+        return;
+    }
     let Some(current_demo) = &*CURRENT_DEMO.borrow(marker) else {
         return;
     };
@@ -145,6 +149,7 @@ pub unsafe fn on_before_cl_playdemo_f(marker: MainThreadMarker) {
         return;
     }
 
+    *CURRENT_DEMO_PENDING.borrow_mut(marker) = None;
     let Some(demo_name) = commands::Args::new(marker).nth(1) else {
         return;
     };
@@ -156,7 +161,8 @@ pub unsafe fn on_after_cl_playdemo_f(marker: MainThreadMarker) {
         return;
     }
 
-    *CURRENT_DEMO.borrow_mut(marker) = mem::take(&mut *CURRENT_DEMO_PENDING.borrow_mut(marker));
+    let pending = mem::take(&mut *CURRENT_DEMO_PENDING.borrow_mut(marker));
+    *CURRENT_DEMO.borrow_mut(marker) = None;
 
     {
         // Safety: no engine functions are called while the reference is active.
@@ -168,6 +174,7 @@ pub unsafe fn on_after_cl_playdemo_f(marker: MainThreadMarker) {
         }
     }
 
+    *CURRENT_DEMO.borrow_mut(marker) = pending;
     if IS_ACTIVE.get(marker) {
         // Start recording the next demo.
         maybe_start_capture(marker);
