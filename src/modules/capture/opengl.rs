@@ -85,54 +85,57 @@ impl OpenGl {
             )
         )?;
 
-        // Save previous bound framebuffer.
-        let mut previous_framebuffer = 0;
-        check!(
-            gl,
-            gl.GetIntegerv(gl::DRAW_FRAMEBUFFER_BINDING, &mut previous_framebuffer)
-        )?;
-
-        // Capture.
-        check!(
-            gl,
-            gl.BindFramebuffer(gl::DRAW_FRAMEBUFFER, self.framebuffer)
-        )?;
+        // Once the wait succeeds, return ownership even if the blit fails.
         let capture = (|| -> eyre::Result<()> {
+            // Save previous bound framebuffer.
+            let mut previous_framebuffer = 0;
             check!(
                 gl,
-                gl.FramebufferTexture2D(
-                    gl::DRAW_FRAMEBUFFER,
-                    gl::COLOR_ATTACHMENT0,
-                    gl::TEXTURE_2D,
-                    self.texture,
-                    0,
-                )
-            )?;
-            check!(
-                gl,
-                gl.BlitFramebuffer(
-                    0,
-                    0,
-                    self.width,
-                    self.height,
-                    0,
-                    0,
-                    self.width,
-                    self.height,
-                    gl::COLOR_BUFFER_BIT,
-                    gl::NEAREST,
-                )
+                gl.GetIntegerv(gl::DRAW_FRAMEBUFFER_BINDING, &mut previous_framebuffer)
             )?;
 
-            Ok(())
+            // Capture.
+            check!(
+                gl,
+                gl.BindFramebuffer(gl::DRAW_FRAMEBUFFER, self.framebuffer)
+            )?;
+            let capture = (|| -> eyre::Result<()> {
+                check!(
+                    gl,
+                    gl.FramebufferTexture2D(
+                        gl::DRAW_FRAMEBUFFER,
+                        gl::COLOR_ATTACHMENT0,
+                        gl::TEXTURE_2D,
+                        self.texture,
+                        0,
+                    )
+                )?;
+                check!(
+                    gl,
+                    gl.BlitFramebuffer(
+                        0,
+                        0,
+                        self.width,
+                        self.height,
+                        0,
+                        0,
+                        self.width,
+                        self.height,
+                        gl::COLOR_BUFFER_BIT,
+                        gl::NEAREST,
+                    )
+                )?;
+
+                Ok(())
+            })();
+            // Restore bound framebuffer even when capture fails.
+            check!(
+                gl,
+                gl.BindFramebuffer(gl::DRAW_FRAMEBUFFER, previous_framebuffer as u32)
+            )?;
+
+            capture
         })();
-        // Restore bound framebuffer even when capture fails.
-        check!(
-            gl,
-            gl.BindFramebuffer(gl::DRAW_FRAMEBUFFER, previous_framebuffer as u32)
-        )?;
-
-        capture?;
         // Transfer ownership to Vulkan.
         check!(
             gl,
@@ -146,10 +149,9 @@ impl OpenGl {
             )
         )?;
 
-        // This is required, otherwise the semaphore isn't "initialized" until much later.
+        // Flush the signal on both success and failure.
         check!(gl, gl.Flush())?;
-
-        Ok(())
+        capture
     }
 }
 
