@@ -131,9 +131,16 @@ fn maybe_start_capture(marker: MainThreadMarker) {
     }
     output_path.set_extension("mp4");
 
+    if output_path.exists() {
+        con_print(
+            marker,
+            &format!("Skipping existing recording {}.\n", output_path.display()),
+        );
+        return;
+    }
     let output_path = output_path.to_string_lossy().to_string();
     engine::con_print(marker, &format!("Recording into {}.\n", &output_path));
-    capture::cap_start_with_filename(marker, output_path);
+    capture::cap_start_unique(marker, output_path);
 }
 
 pub fn stop(marker: MainThreadMarker) {

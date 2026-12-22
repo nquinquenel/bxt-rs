@@ -103,6 +103,7 @@ impl Muxer {
         fps: u64,
         pixel_format: PixelFormat,
         filename: &str,
+        overwrite: bool,
         custom_ffmpeg_args: Option<&[&str]>,
     ) -> Result<Self, MuxerInitError> {
         #[rustfmt::skip]
@@ -135,7 +136,7 @@ impl Muxer {
         #[rustfmt::skip]
         args.extend_from_slice(&[
             "-movflags", "+faststart",
-            "-y",
+            if overwrite { "-y" } else { "-n" },
             filename,
         ]);
 

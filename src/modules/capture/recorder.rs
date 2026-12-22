@@ -103,6 +103,7 @@ impl Recorder {
         slowdown: f64,
         mut capture_type: CaptureType,
         filename: &str,
+        overwrite: bool,
         custom_ffmpeg_args: Option<&[&str]>,
         sampling_exposure: f64,
         sampling_min_fps: f64,
@@ -172,6 +173,7 @@ impl Recorder {
             fps,
             pixel_format,
             filename,
+            overwrite,
             custom_ffmpeg_args,
         ) {
             Ok(muxer) => muxer,
