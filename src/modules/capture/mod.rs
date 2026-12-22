@@ -213,7 +213,7 @@ static BXT_CAP_START: Command = Command::new(
 
 Starts capturing video. The default filename is `output.mp4`.
 
-If the filename ends with `.wav`, captures only the sound.",
+If the filename ends with `.wav`, writes stereo PCM and ignores the video encoding preset.",
         cap_start as fn(_),
         cap_start_with_filename as fn(_, _)
     ),
@@ -290,6 +290,15 @@ pub fn cap_stop(marker: MainThreadMarker) {
     capture_video_per_demo::stop(marker);
 }
 
+// S_TransferStereo16 emits two stereo pairs per painted tick. Without a mixer
+// the recorder synthesizes silence directly at 22050 Hz.
+unsafe fn mixer_rate(marker: MainThreadMarker) -> Option<i32> {
+    (*engine::shm.get(marker))
+        .as_ref()
+        .map_or(Some(22050), |shm| shm.speed.checked_mul(2))
+        .filter(|&rate| rate > 0)
+}
+
 pub unsafe fn capture_frame(marker: MainThreadMarker) {
     if !Capture.is_enabled(marker) {
         return;
@@ -309,7 +318,9 @@ pub unsafe fn capture_frame(marker: MainThreadMarker) {
         let fps = BXT_CAP_FPS.as_u64(marker).max(1);
         let slowdown = BXT_CAP_SLOWDOWN.as_f32(marker).max(0.1) as f64;
 
-        let capture_type = if HAVE_REQUIRED_GL_EXTENSIONS.get(marker)
+        let capture_type = if filename.ends_with(".wav") {
+            CaptureType::AudioOnly
+        } else if HAVE_REQUIRED_GL_EXTENSIONS.get(marker)
             && !BXT_CAP_FORCE_FALLBACK.as_bool(marker)
             // Check Vulkan last.
             //
@@ -347,7 +358,16 @@ pub unsafe fn capture_frame(marker: MainThreadMarker) {
             .max(fps as f32)
             .into();
 
+        let Some(audio_rate) = mixer_rate(marker) else {
+            con_print(
+                marker,
+                "Cannot start recording with an invalid mixer rate.\n",
+            );
+            *state = State::Idle;
+            return;
+        };
         match Recorder::init(
+            audio_rate,
             width,
             height,
             fps,
@@ -388,7 +408,9 @@ pub unsafe fn capture_frame(marker: MainThreadMarker) {
     }
 
     // Check for resolution changes.
-    if recorder.width() != width || recorder.height() != height {
+    if !matches!(recorder.capture_type(), CaptureType::AudioOnly)
+        && (recorder.width() != width || recorder.height() != height)
+    {
         con_print(
             marker,
             &format!(

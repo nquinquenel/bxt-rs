@@ -8,6 +8,7 @@ use thiserror::Error;
 pub struct Muxer {
     child: Child,
     video_pts: u64,
+    audio_only: bool,
     audio_pts: u64,
 }
 
@@ -98,6 +99,7 @@ fn packet<W: Write>(mut writer: W, startcode: u64, data: &[u8]) -> Result<(), io
 impl Muxer {
     #[instrument(name = "Muxer::new")]
     pub fn new(
+        audio_rate: u64,
         width: u64,
         height: u64,
         fps: u64,
@@ -139,6 +141,28 @@ impl Muxer {
             filename,
         ]);
 
+        let audio_only = filename.ends_with(".wav");
+        let rate = audio_rate.to_string();
+        if audio_only {
+            // WAV uses raw PCM. The video preset, filters and MP4 options do not apply.
+            args = vec![
+                "-loglevel",
+                "error",
+                "-f",
+                "s16le",
+                "-ar",
+                &rate,
+                "-ac",
+                "2",
+                "-i",
+                "pipe:",
+                "-c:a",
+                "pcm_s16le",
+                "-y",
+                filename,
+            ];
+        }
+
         let mut command = Command::new("ffmpeg");
         command
             .args(&args)
@@ -157,6 +181,15 @@ impl Muxer {
 
         const MAIN_STARTCODE: u64 = 0x4e4d7a561f5f04ad;
         const STREAM_STARTCODE: u64 = 0x4e5311405bf2f9db;
+
+        if audio_only {
+            return Ok(Self {
+                child,
+                video_pts: 0,
+                audio_pts: 0,
+                audio_only,
+            });
+        }
 
         writer.write_all(b"nut/multimedia container\0")?;
 
@@ -224,6 +257,7 @@ impl Muxer {
             child,
             video_pts: 0,
             audio_pts: 0,
+            audio_only: filename.ends_with(".wav"),
         })
     }
 
@@ -271,6 +305,12 @@ impl Muxer {
 
     #[instrument(name = "Muxer::write_audio_frame", skip_all)]
     pub fn write_audio_frame(&mut self, data: &[u8]) -> Result<(), io::Error> {
+        if self.audio_only {
+            self.child.stdin.as_mut().unwrap().write_all(data)?;
+            self.audio_pts += data.len() as u64 / 4;
+            return Ok(());
+        }
+
         const SYNCPOINT_STARTCODE: u64 = 0x4e4be4adeeca4569;
 
         let mut writer = self.child.stdin.as_mut().unwrap();
