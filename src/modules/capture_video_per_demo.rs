@@ -57,6 +57,8 @@ static CURRENT_DEMO: MainThreadRefCell<Option<CString>> = MainThreadRefCell::new
 ///
 /// Necessary because CL_PlayDemo_f() calls CL_Disconnect().
 static CURRENT_DEMO_PENDING: MainThreadRefCell<Option<CString>> = MainThreadRefCell::new(None);
+// A failed playdemo can leave the old playback flag set if it returns before disconnecting.
+static WAITING_FOR_DISCONNECT: MainThreadCell<bool> = MainThreadCell::new(false);
 /// Whether the module is active.
 ///
 /// If `true`, playing a new demo will start a new video recording.
@@ -149,6 +151,7 @@ pub unsafe fn on_before_cl_playdemo_f(marker: MainThreadMarker) {
         return;
     }
 
+    WAITING_FOR_DISCONNECT.set(marker, (*engine::cls_demos.get(marker)).demoplayback != 0);
     *CURRENT_DEMO_PENDING.borrow_mut(marker) = None;
     let Some(demo_name) = commands::Args::new(marker).nth(1) else {
         return;
@@ -162,6 +165,10 @@ pub unsafe fn on_after_cl_playdemo_f(marker: MainThreadMarker) {
     }
 
     let pending = mem::take(&mut *CURRENT_DEMO_PENDING.borrow_mut(marker));
+    if WAITING_FOR_DISCONNECT.get(marker) {
+        // The engine never left the previous demo. Do not assign the new name to it.
+        return;
+    }
     *CURRENT_DEMO.borrow_mut(marker) = None;
 
     {
@@ -187,6 +194,7 @@ pub unsafe fn on_cl_disconnect(marker: MainThreadMarker) -> bool {
         return false;
     }
 
+    WAITING_FOR_DISCONNECT.set(marker, false);
     *CURRENT_DEMO.borrow_mut(marker) = None;
 
     if !IS_ACTIVE.get(marker) {
