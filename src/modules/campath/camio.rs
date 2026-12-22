@@ -162,13 +162,15 @@ DATA
 0 2443.9453125 2796.3203125 -1898.9375 0 -5.559475421905518 -116.619873046875 90
 0.016666699200868607 2443.9453125 2796.3203125 -1898.9375 0 -5.559475421905518 -116.619873046875 90";
 
-        let res = read_camio(input);
-        if let Ok(mdt) = res {
-            assert!(mdt.0.is_empty());
-            assert_eq!(mdt.1.campaths.len(), 2);
-            assert_eq!(mdt.1.campaths[0].fov, 90.);
-            assert_eq!(mdt.1.campaths[1].time, 0.016666699200868607);
-        }
+        let (remaining, path) = read_camio(input).unwrap();
+        assert!(remaining.is_empty());
+        assert_eq!(path.campaths.len(), 2);
+        assert_eq!(path.campaths[0].fov, 90.);
+        assert_eq!(path.campaths[1].time, 0.016666699200868607);
+        let tied = input.replace("0.016666699200868607 ", "0 ");
+        assert!(read_camio(&tied).is_ok());
+        let decreasing = input.replace("0.016666699200868607 ", "-1 ");
+        assert!(read_camio(&decreasing).is_err());
     }
 
     #[test]
