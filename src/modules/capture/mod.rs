@@ -347,7 +347,13 @@ pub unsafe fn capture_frame(marker: MainThreadMarker) {
             .max(fps as f32)
             .into();
 
+        // S_TransferStereo16 supplies two sample pairs per painted mixer tick.
+        // Silent capture generates samples directly at 22050 Hz.
+        let audio_rate = (*engine::shm.get(marker))
+            .as_ref()
+            .map_or(22050, |shm| shm.speed.saturating_mul(2));
         match Recorder::init(
+            audio_rate,
             width,
             height,
             fps,
