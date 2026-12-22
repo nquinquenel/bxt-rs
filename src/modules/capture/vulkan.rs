@@ -12,6 +12,73 @@ use super::muxer::Muxer;
 use super::opengl::Uuids;
 use super::ExternalObject;
 
+struct Readback {
+    device: ash::Device,
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    fence: vk::Fence,
+    mapped: *const u8,
+}
+
+// The mapped pointer moves with its owning device to the sole recording worker.
+// Only read it after the corresponding fence has signaled and the cache is invalidated.
+unsafe impl Send for Readback {}
+
+impl Readback {
+    // Each slot owns its resources immediately. Failure to allocate or map the
+    // second slot also drops the first one before the device can be released.
+    fn new(
+        device: &ash::Device,
+        size: u64,
+        properties: &vk::PhysicalDeviceMemoryProperties,
+    ) -> eyre::Result<Self> {
+        let mut slot = Self {
+            device: device.clone(),
+            buffer: vk::Buffer::null(),
+            memory: vk::DeviceMemory::null(),
+            fence: vk::Fence::null(),
+            mapped: std::ptr::null(),
+        };
+        let info = vk::BufferCreateInfo::builder()
+            .size(size)
+            .usage(vk::BufferUsageFlags::TRANSFER_DST)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        unsafe {
+            slot.buffer = device.create_buffer(&info, None)?;
+            let req = device.get_buffer_memory_requirements(slot.buffer);
+            let index = find_memorytype_index(
+                &req,
+                properties,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_CACHED,
+            )
+            .ok_or_else(|| eyre!("couldn't find readback memory type"))?;
+            let alloc = vk::MemoryAllocateInfo::builder()
+                .allocation_size(req.size)
+                .memory_type_index(index);
+            slot.memory = device.allocate_memory(&alloc, None)?;
+            device.bind_buffer_memory(slot.buffer, slot.memory, 0)?;
+            slot.fence = device.create_fence(&vk::FenceCreateInfo::default(), None)?;
+            slot.mapped = device
+                .map_memory(slot.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())?
+                .cast();
+        }
+        Ok(slot)
+    }
+}
+
+impl Drop for Readback {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.mapped.is_null() {
+                self.device.unmap_memory(self.memory);
+            }
+            self.device.destroy_fence(self.fence, None);
+            self.device.destroy_buffer(self.buffer, None);
+            self.device.free_memory(self.memory, None);
+        }
+    }
+}
+
 pub struct Vulkan {
     width: u32,
     height: u32,
@@ -22,6 +89,10 @@ pub struct Vulkan {
     command_buffer_acquire: vk::CommandBuffer,
     fence_acquire: vk::Fence,
     command_buffer_color_conversion: vk::CommandBuffer,
+    previous_conversion: vk::CommandBuffer,
+    readbacks: Vec<Readback>,
+    pending: Option<usize>,
+    audio: Vec<Vec<u8>>,
     command_buffer_accumulate: vk::CommandBuffer,
     fence_accumulate: vk::Fence,
     queue: vk::Queue,
@@ -41,8 +112,6 @@ pub struct Vulkan {
     external_semaphore_fd: ash::extensions::khr::ExternalSemaphoreFd,
     #[cfg(windows)]
     external_semaphore_win32: ash::extensions::khr::ExternalSemaphoreWin32,
-    buffer: vk::Buffer,
-    buffer_memory: vk::DeviceMemory,
     buffer_color_conversion_output: vk::Buffer,
     buffer_color_conversion_output_memory: vk::DeviceMemory,
     sampler_acquired: vk::Sampler,
@@ -102,8 +171,6 @@ impl Drop for Vulkan {
                 .free_memory(self.buffer_color_conversion_output_memory, None);
             self.device
                 .destroy_buffer(self.buffer_color_conversion_output, None);
-            self.device.free_memory(self.buffer_memory, None);
-            self.device.destroy_buffer(self.buffer, None);
             self.device.destroy_semaphore(self.semaphore, None);
             self.device
                 .destroy_image_view(self.image_view_acquired, None);
@@ -121,9 +188,12 @@ impl Drop for Vulkan {
                 &[
                     self.command_buffer_acquire,
                     self.command_buffer_color_conversion,
+                    self.previous_conversion,
                     self.command_buffer_accumulate,
                 ],
             );
+            // The slot destructors use the device, so run them before destroying it.
+            self.readbacks.clear();
             self.device.destroy_fence(self.fence_acquire, None);
             self.device.destroy_fence(self.fence_accumulate, None);
             self.device.destroy_command_pool(self.command_pool, None);
@@ -320,14 +390,27 @@ impl Vulkan {
 
     #[instrument(skip(self, muxer))]
     pub unsafe fn convert_colors_and_mux(
-        &self,
+        &mut self,
         muxer: &mut Muxer,
         frames: usize,
     ) -> eyre::Result<()> {
+        // Slot 0 and its command buffer are free. Slot 1 may still be in flight.
+        let slot = &self.readbacks[0];
         let begin_info = vk::CommandBufferBeginInfo::builder()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         self.device
             .begin_command_buffer(self.command_buffer_color_conversion, &begin_info)?;
+        // The intermediate shader output is shared. Finish the previous transfer
+        // read before the next dispatch writes to the same buffer.
+        self.device.cmd_pipeline_barrier(
+            self.command_buffer_color_conversion,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[],
+        );
 
         // Set a barrier for the color conversion stage.
         if self.is_sampling {
@@ -431,7 +514,7 @@ impl Vulkan {
         self.device.cmd_copy_buffer(
             self.command_buffer_color_conversion,
             self.buffer_color_conversion_output,
-            self.buffer,
+            slot.buffer,
             &[*buffer_copy],
         );
 
@@ -441,7 +524,7 @@ impl Vulkan {
             .dst_access_mask(vk::AccessFlags::HOST_READ)
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .buffer(self.buffer)
+            .buffer(slot.buffer)
             .offset(0)
             .size(vk::WHOLE_SIZE);
 
@@ -554,50 +637,58 @@ impl Vulkan {
         self.device
             .end_command_buffer(self.command_buffer_color_conversion)?;
 
-        let create_info = vk::FenceCreateInfo::default();
-        let fence = self.device.create_fence(&create_info, None)?;
-
-        let command_buffers = [self.command_buffer_color_conversion];
-        let submit_info = vk::SubmitInfo::builder().command_buffers(&command_buffers);
+        self.device.reset_fences(&[slot.fence])?;
+        let commands = [self.command_buffer_color_conversion];
+        let submit = vk::SubmitInfo::builder().command_buffers(&commands);
         self.device
-            .queue_submit(self.queue, &[*submit_info], fence)?;
+            .queue_submit(self.queue, &[*submit], slot.fence)?;
 
+        self.flush_readback(muxer)?;
+        // The previous fence has signaled. Rotate the command buffers together
+        // with their staging slots so the next submission can reuse slot 0.
+        std::mem::swap(
+            &mut self.command_buffer_color_conversion,
+            &mut self.previous_conversion,
+        );
+        self.readbacks.swap(0, 1);
+        self.pending = Some(frames);
+        Ok(())
+    }
+
+    pub fn write_audio(&mut self, muxer: &mut Muxer, samples: Vec<u8>) -> eyre::Result<()> {
+        // Keep audio following a delayed frame in its original packet order.
+        if self.pending.is_some() {
+            self.audio.push(samples);
+            if self.audio.len() >= 64 {
+                unsafe { self.flush_readback(muxer)? };
+            }
+        } else {
+            muxer.write_audio_frame(&samples)?;
+        }
+        Ok(())
+    }
+
+    pub unsafe fn flush_readback(&mut self, muxer: &mut Muxer) -> eyre::Result<()> {
+        let Some(frames) = self.pending.take() else {
+            return Ok(());
+        };
+        let slot = &self.readbacks[1];
         {
             let _span = info_span!("wait for fence color conversion").entered();
-
-            self.device
-                .wait_for_fences(&[fence], true, u64::max_value())?;
+            self.device.wait_for_fences(&[slot.fence], true, u64::MAX)?;
         }
-
-        let pixels = self.device.map_memory(
-            self.buffer_memory,
-            0,
-            vk::WHOLE_SIZE,
-            vk::MemoryMapFlags::empty(),
-        )?;
-
-        let mapped_memory_range = vk::MappedMemoryRange::builder()
-            .memory(self.buffer_memory)
+        let range = vk::MappedMemoryRange::builder()
+            .memory(slot.memory)
             .size(vk::WHOLE_SIZE);
-        self.device
-            .invalidate_mapped_memory_ranges(&[*mapped_memory_range])?;
-
-        // Save into a file.
-        {
-            let pixels: &[u8] = slice::from_raw_parts(
-                pixels.cast(),
-                self.width as usize * self.height as usize / 2 * 3,
-            );
-
-            for _ in 0..frames {
-                muxer.write_video_frame(pixels)?;
-            }
+        self.device.invalidate_mapped_memory_ranges(&[*range])?;
+        let size = self.width as usize * self.height as usize / 2 * 3;
+        let pixels = slice::from_raw_parts(slot.mapped, size);
+        for _ in 0..frames {
+            muxer.write_video_frame(pixels)?;
         }
-
-        self.device.unmap_memory(self.buffer_memory);
-
-        // Cleanup.
-        self.device.destroy_fence(fence, None);
+        for samples in self.audio.drain(..) {
+            muxer.write_audio_frame(&samples)?;
+        }
 
         Ok(())
     }
@@ -844,11 +935,12 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
     let create_info = vk::CommandBufferAllocateInfo::builder()
         .command_pool(command_pool)
         .level(vk::CommandBufferLevel::PRIMARY)
-        .command_buffer_count(3);
+        .command_buffer_count(4);
     let command_buffers = unsafe { device.allocate_command_buffers(&create_info)? };
     let command_buffer_acquire = command_buffers[0];
     let command_buffer_color_conversion = command_buffers[1];
     let command_buffer_accumulate = command_buffers[2];
+    let previous_conversion = command_buffers[3];
 
     // Queue.
     let queue = unsafe { device.get_device_queue(queue_family_index, 0) };
@@ -1075,25 +1167,11 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
         )?
     };
 
-    // Buffer for reading image pixels.
-    let create_info = vk::BufferCreateInfo::builder()
-        .size(width as u64 * height as u64 / 2 * 3) // Full-res Y + quarter-res U, V.
-        .usage(vk::BufferUsageFlags::TRANSFER_DST)
-        .sharing_mode(vk::SharingMode::EXCLUSIVE);
-    let buffer = unsafe { device.create_buffer(&create_info, None)? };
-
-    let buffer_memory_requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
-    let buffer_memory_type_index = find_memorytype_index(
-        &buffer_memory_requirements,
-        &memory_properties,
-        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_CACHED,
-    )
-    .ok_or_else(|| eyre!("couldn't find buffer memory type"))?;
-    let create_info = vk::MemoryAllocateInfo::builder()
-        .allocation_size(buffer_memory_requirements.size)
-        .memory_type_index(buffer_memory_type_index);
-    let buffer_memory = unsafe { device.allocate_memory(&create_info, None)? };
-    unsafe { device.bind_buffer_memory(buffer, buffer_memory, 0)? };
+    let size = width as u64 * height as u64 / 2 * 3;
+    let readbacks = vec![
+        Readback::new(&device, size, &memory_properties)?,
+        Readback::new(&device, size, &memory_properties)?,
+    ];
 
     // Descriptor set layout for the color conversion shader.
     let bindings = [
@@ -1431,6 +1509,10 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
         command_buffer_accumulate,
         fence_accumulate,
         command_buffer_color_conversion,
+        previous_conversion,
+        readbacks,
+        pending: None,
+        audio: Vec::new(),
         queue,
         image_frame,
         image_frame_memory,
@@ -1454,8 +1536,6 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
         external_semaphore_win32,
         buffer_color_conversion_output,
         buffer_color_conversion_output_memory,
-        buffer,
-        buffer_memory,
         descriptor_set_layout_color_conversion,
         descriptor_set_layout_accumulate,
         descriptor_pool,
