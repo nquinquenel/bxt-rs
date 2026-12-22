@@ -270,6 +270,14 @@ impl Recorder {
                 .take()
                 .unwrap_or_else(|| eyre!("recording thread error"))),
             Ok(ThreadToMain::Error(err)) => Err(err),
+            Ok(ThreadToMain::FfmpegOutput(output)) => {
+                // A failed send may already have consumed the worker error.
+                self.ffmpeg_output = Some(output);
+                Err(self
+                    .thread_error
+                    .take()
+                    .unwrap_or_else(|| eyre!("recording worker stopped")))
+            }
             Ok(message) => Ok(message),
         }
     }
@@ -556,13 +564,21 @@ fn thread(
                 }
             }
             Err(err) => {
-                s.send(ThreadToMain::Error(err)).unwrap();
+                // Unblock a producer waiting on a full input queue before sending
+                // the worker error followed by the encoder diagnostics.
+                drop(r);
+                let _ = s.send(ThreadToMain::Error(err));
                 break;
             }
         }
     }
 
     let output = muxer.close();
+    let output = output.unwrap_or_else(|err| {
+        let diagnostic = err.to_string();
+        let _ = s.send(ThreadToMain::Error(err.into()));
+        diagnostic
+    });
     s.send(ThreadToMain::FfmpegOutput(output)).unwrap();
 }
 
