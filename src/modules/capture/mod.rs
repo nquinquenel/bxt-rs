@@ -309,7 +309,9 @@ pub unsafe fn capture_frame(marker: MainThreadMarker) {
         let fps = BXT_CAP_FPS.as_u64(marker).max(1);
         let slowdown = BXT_CAP_SLOWDOWN.as_f32(marker).max(0.1) as f64;
 
-        let capture_type = if HAVE_REQUIRED_GL_EXTENSIONS.get(marker)
+        let capture_type = if filename.ends_with(".wav") {
+            CaptureType::AudioOnly
+        } else if HAVE_REQUIRED_GL_EXTENSIONS.get(marker)
             && !BXT_CAP_FORCE_FALLBACK.as_bool(marker)
             // Check Vulkan last.
             //
@@ -388,7 +390,9 @@ pub unsafe fn capture_frame(marker: MainThreadMarker) {
     }
 
     // Check for resolution changes.
-    if recorder.width() != width || recorder.height() != height {
+    if !matches!(recorder.capture_type(), CaptureType::AudioOnly)
+        && (recorder.width() != width || recorder.height() != height)
+    {
         con_print(
             marker,
             &format!(

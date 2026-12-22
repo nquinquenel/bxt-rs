@@ -69,6 +69,7 @@ pub struct Recorder {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CaptureType {
+    AudioOnly,
     Vulkan(Uuids),
     ReadPixels,
 }
@@ -107,8 +108,9 @@ impl Recorder {
         sampling_exposure: f64,
         sampling_min_fps: f64,
     ) -> eyre::Result<Recorder> {
+        let audio_only = matches!(capture_type, CaptureType::AudioOnly);
         ensure!(
-            width % 2 == 0 && height % 2 == 0,
+            audio_only || (width % 2 == 0 && height % 2 == 0),
             "can't handle odd game resolutions yet: {}×{}",
             width,
             height,
@@ -153,7 +155,7 @@ impl Recorder {
         let sampling_fps = (sampling_min_fps / recording_fps).ceil() * recording_fps;
         let sampling_time_step = 1. / sampling_fps;
 
-        let sampling_buffers = if is_sampling && vulkan.is_none() {
+        let sampling_buffers = if is_sampling && vulkan.is_none() && !audio_only {
             let count = width as usize * height as usize * 3;
             Some((vec![0u16; count].into(), vec![0u8; count].into()))
         } else {
@@ -197,7 +199,7 @@ impl Recorder {
         let (to_thread_sender, from_main_receiver) = bounded(64);
         let (to_main_sender, from_thread_receiver) = bounded(2);
 
-        let pixels = if vulkan.is_none() {
+        let pixels = if vulkan.is_none() && !audio_only {
             let buffer: Box<[u8]> = vec![0u8; width as usize * height as usize * 3].into();
             let pixels = buffer.clone();
             to_main_sender
@@ -299,6 +301,7 @@ impl Recorder {
     #[instrument(skip_all)]
     pub unsafe fn capture_opengl(&mut self, marker: MainThreadMarker) -> eyre::Result<()> {
         match self.capture_type {
+            CaptureType::AudioOnly => Ok(()),
             CaptureType::Vulkan(_) => {
                 if self.opengl.is_none() {
                     self.initialize_opengl_capturing(marker)?;
@@ -402,6 +405,10 @@ impl Recorder {
 
     #[instrument(skip_all)]
     pub unsafe fn record_last_frame(&mut self) -> eyre::Result<()> {
+        if matches!(self.capture_type, CaptureType::AudioOnly) {
+            self.video_remainder = 0.;
+            return Ok(());
+        }
         if self.is_sampling() {
             loop {
                 let weight = self.current_sampling_weight();
