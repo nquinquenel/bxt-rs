@@ -348,7 +348,10 @@ fn export_stop(marker: MainThreadMarker) {
     }
 
     let should_reset = if let State::Exporting(ref mut exporter) = *STATE.borrow_mut(marker) {
-        exporter.write();
+        if let Err(err) = exporter.write() {
+            con_print(marker, &format!("Error writing camera path: {err}\n"));
+            return;
+        }
         con_print(marker, "Stopped capturing player motion.\n");
 
         // CL_PlayDemo_f has a CL_Disconnect call inside before reading the demo.
