@@ -111,8 +111,8 @@ fn demos_in_folder(dir: &Path) -> Result<impl Iterator<Item = PathBuf>, String> 
         if path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("dem"))
-            && entry
-                .file_type()
+            && path
+                .metadata()
                 .map_err(|err| format!("{}: {err}", path.display()))?
                 .is_file()
         {
@@ -136,17 +136,21 @@ fn run_demos_by_number(prefix: &Path) -> Result<impl DoubleEndedIterator<Item = 
     };
 
     let dir = prefix.parent().unwrap();
-    let mut demos: Vec<_> = demos_in_folder(dir)?
-        .filter_map(|path| {
-            path.file_stem()
-                .and_then(OsStr::to_str)
-                .filter(|name| name.starts_with(&name_prefix))
-                .and_then(|name| name[name_prefix.len()..].parse::<usize>().ok())
-                .map(|number| (path, number))
-        })
-        .collect();
+    let mut demos = Vec::new();
+    for path in demos_in_folder(dir)? {
+        let stem = path
+            .file_stem()
+            .and_then(OsStr::to_str)
+            .ok_or_else(|| format!("invalid demo filename {}", path.display()))?;
+        if let Some(number) = stem
+            .strip_prefix(&name_prefix)
+            .and_then(|n| n.parse::<usize>().ok())
+        {
+            demos.push((path, number));
+        }
+    }
 
-    demos.sort_unstable_by_key(|(_, number)| *number);
+    demos.sort_unstable_by(|(a, i), (b, j)| i.cmp(j).then_with(|| a.cmp(b)));
 
     Ok(demos.into_iter().map(|(path, _)| path))
 }
