@@ -22,34 +22,20 @@ pub struct CamIO {
 }
 
 impl CamIO {
-    fn find_next_entry(&self, time: f64) -> usize {
-        if time <= 0. || self.campaths.is_empty() {
-            return 1;
-        }
-
-        self.campaths
-            .iter()
-            .position(|e| time < e.time)
-            .unwrap_or(self.campaths.len())
-    }
-
     pub fn get_view(&self, time: f64) -> Option<ViewInfoCamIO> {
-        let next_campath_index = self.find_next_entry(time);
-
-        if next_campath_index >= self.campaths.len() {
+        if !time.is_finite() || time > self.campaths.last()?.time {
             return None;
         }
-
-        let next_campath_index = {
-            if next_campath_index == 0 {
-                1 // it is possible that offset is too high and we're at first frame
-            } else {
-                next_campath_index
-            }
-        };
-
-        let curr_entry = self.campaths[next_campath_index - 1];
-        let next_entry = self.campaths[next_campath_index];
+        // Parsed timestamps are nondecreasing. Prefer the last key at an exact tie.
+        let next = self.campaths.partition_point(|entry| entry.time <= time);
+        if next == 0 {
+            return self.campaths.first().copied();
+        }
+        let curr_entry = self.campaths[next - 1];
+        if curr_entry.time == time {
+            return Some(curr_entry);
+        }
+        let next_entry = self.campaths[next];
         let target = (time - curr_entry.time) / (next_entry.time - curr_entry.time);
 
         let new_vieworg = curr_entry
@@ -119,22 +105,52 @@ fn cam(i: &str) -> IResult<&str, ViewInfoCamIO> {
 }
 
 pub fn read_camio(i: &str) -> IResult<&str, CamIO> {
-    map(
-        preceded(
-            header,
-            all_consuming(delimited(
-                opt(multispace0),
-                separated_list0(newline, cam),
-                opt(multispace0),
-            )),
+    nom::combinator::verify(
+        map(
+            preceded(
+                header,
+                all_consuming(delimited(
+                    opt(multispace0),
+                    separated_list0(newline, cam),
+                    opt(multispace0),
+                )),
+            ),
+            |campaths| CamIO { campaths },
         ),
-        |campaths| CamIO { campaths },
+        |cam: &CamIO| {
+            cam.campaths.iter().all(|e| e.time.is_finite())
+                && cam
+                    .campaths
+                    .windows(2)
+                    .all(|pair| pair[0].time <= pair[1].time)
+        },
     )(i)
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn seeks_and_tied_keys() {
+        let key = |time, fov| ViewInfoCamIO {
+            time,
+            fov,
+            viewinfo: ViewInfo {
+                vieworg: glam::Vec3::ZERO,
+                viewangles: glam::Vec3::ZERO,
+            },
+        };
+        let mut path = CamIO {
+            campaths: vec![key(1., 60.)],
+        };
+        assert_eq!(path.get_view(0.5).unwrap().fov, 60.);
+        assert_eq!(path.get_view(1.).unwrap().fov, 60.);
+        assert!(path.get_view(2.).is_none());
+        path.campaths.extend([key(1., 80.), key(2., 100.)]);
+        assert_eq!(path.get_view(1.5).unwrap().fov, 90.);
+        assert_eq!(path.get_view(1.).unwrap().fov, 80.);
+    }
 
     #[test]
     fn parse_ok() {
@@ -146,13 +162,15 @@ DATA
 0 2443.9453125 2796.3203125 -1898.9375 0 -5.559475421905518 -116.619873046875 90
 0.016666699200868607 2443.9453125 2796.3203125 -1898.9375 0 -5.559475421905518 -116.619873046875 90";
 
-        let res = read_camio(input);
-        if let Ok(mdt) = res {
-            assert!(mdt.0.is_empty());
-            assert_eq!(mdt.1.campaths.len(), 2);
-            assert_eq!(mdt.1.campaths[0].fov, 90.);
-            assert_eq!(mdt.1.campaths[1].time, 0.016666699200868607);
-        }
+        let (remaining, path) = read_camio(input).unwrap();
+        assert!(remaining.is_empty());
+        assert_eq!(path.campaths.len(), 2);
+        assert_eq!(path.campaths[0].fov, 90.);
+        assert_eq!(path.campaths[1].time, 0.016666699200868607);
+        let tied = input.replace("0.016666699200868607 ", "0 ");
+        assert!(read_camio(&tied).is_ok());
+        let decreasing = input.replace("0.016666699200868607 ", "-1 ");
+        assert!(read_camio(&decreasing).is_err());
     }
 
     #[test]
