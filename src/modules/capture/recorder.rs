@@ -20,6 +20,9 @@ pub struct Recorder {
     /// The target time base.
     time_base: f64,
 
+    /// Effective sample pairs per second at the time we wrote the stream header.
+    audio_rate: i32,
+
     /// The slowdown factor. For example, `2` means two times slower.
     slowdown: f64,
 
@@ -108,7 +111,6 @@ impl Recorder {
         sampling_exposure: f64,
         sampling_min_fps: f64,
     ) -> eyre::Result<Recorder> {
-        ensure!(audio_rate > 0, "invalid mixer rate: {audio_rate}");
         ensure!(
             width % 2 == 0 && height % 2 == 0,
             "can't handle odd game resolutions yet: {}×{}",
@@ -226,6 +228,7 @@ impl Recorder {
             .unwrap();
 
         Ok(Recorder {
+            audio_rate,
             width,
             height,
             time_base,
@@ -509,6 +512,10 @@ impl Recorder {
 
     pub fn reset_opengl(&mut self) {
         self.opengl = None;
+    }
+
+    pub fn audio_rate(&self) -> i32 {
+        self.audio_rate
     }
 
     pub fn width(&self) -> i32 {
