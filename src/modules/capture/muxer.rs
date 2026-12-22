@@ -6,9 +6,90 @@ use std::process::{Child, Command, Stdio};
 use thiserror::Error;
 
 pub struct Muxer {
-    child: Child,
+    child: Encoder,
     video_pts: u64,
     audio_pts: u64,
+}
+
+// Own stdin separately so early returns while writing the header also close the pipe,
+// reap the process and join the reader.
+struct Encoder {
+    stdin: Option<std::process::ChildStdin>,
+    child: Child,
+    reader: Option<std::thread::JoinHandle<io::Result<Vec<u8>>>>,
+}
+
+impl Encoder {
+    fn new(mut child: Child) -> io::Result<Self> {
+        let stderr = child.stderr.take().expect("stderr configured as piped");
+        let reader = match std::thread::Builder::new()
+            .name("FFmpeg stderr".into())
+            .spawn(move || read_tail(stderr))
+        {
+            Ok(reader) => reader,
+            Err(err) => {
+                let _ = child.wait();
+                return Err(err);
+            }
+        };
+        Ok(Self {
+            stdin: child.stdin.take(),
+            child,
+            reader: Some(reader),
+        })
+    }
+
+    fn wait_with_output(mut self) -> io::Result<std::process::Output> {
+        self.stdin.take();
+        let status = self.child.wait();
+        let stderr = self
+            .reader
+            .take()
+            .expect("reader present until shutdown")
+            .join()
+            .map_err(|_| io::Error::other("FFmpeg reader panicked"))??;
+        Ok(std::process::Output {
+            status: status?,
+            stdout: Vec::new(),
+            stderr,
+        })
+    }
+}
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        if let Some(reader) = self.reader.take() {
+            self.stdin.take();
+            let _ = self.child.wait();
+            let _ = reader.join();
+        }
+    }
+}
+
+fn read_tail(mut stream: impl io::Read) -> io::Result<Vec<u8>> {
+    const LIMIT: usize = 64 * 1024;
+    let mut tail = std::collections::VecDeque::with_capacity(LIMIT);
+    let mut buf = [0; 8192];
+    loop {
+        let len = match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        tail.drain(..(tail.len() + len).saturating_sub(LIMIT));
+        tail.extend(&buf[..len]);
+    }
+    Ok(tail.into())
+}
+
+#[test]
+fn diagnostics_keep_the_end_of_a_long_stream() {
+    let mut input = vec![b'X'; 200_000];
+    input.extend_from_slice(b"trailer failure");
+    let tail = read_tail(&input[..]).unwrap();
+    assert_eq!(tail.len(), 65536);
+    assert!(tail.ends_with(b"trailer failure"));
 }
 
 #[derive(Error, Debug)]
@@ -150,9 +231,10 @@ impl Muxer {
         #[cfg(windows)]
         command.creation_flags(winapi::um::winbase::CREATE_NO_WINDOW);
 
-        let mut child = info_span!("spawn")
+        let child = info_span!("spawn")
             .in_scope(|| command.spawn())
             .map_err(MuxerInitError::FfmpegSpawn)?;
+        let mut child = Encoder::new(child)?;
         let mut writer = child.stdin.as_mut().unwrap();
 
         const MAIN_STARTCODE: u64 = 0x4e4d7a561f5f04ad;
@@ -310,8 +392,15 @@ impl Muxer {
 
     /// Waits for the child process to exit and returns its output.
     #[instrument(name = "Muxer::close", skip_all)]
-    pub fn close(self) -> String {
-        let output = self.child.wait_with_output().unwrap();
-        String::from_utf8_lossy(&output.stderr).into_owned()
+    pub fn close(self) -> io::Result<String> {
+        let output = self.child.wait_with_output()?;
+        let diagnostics = String::from_utf8_lossy(&output.stderr);
+        if !output.status.success() {
+            return Err(io::Error::other(format!(
+                "FFmpeg failed ({}): {diagnostics}",
+                output.status
+            )));
+        }
+        Ok(diagnostics.into_owned())
     }
 }
