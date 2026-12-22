@@ -44,6 +44,9 @@ pub struct Recorder {
     /// OpenGL state; might be missing if the capturing just started or just after an engine
     /// restart.
     opengl: Option<OpenGl>,
+    // Drop order matters. Win32 imports are borrowed by GL until its objects are deleted.
+    #[cfg(windows)]
+    imports: Option<ExternalHandles>,
 
     /// Whether Vulkan has already acquired the last frame.
     acquired_image: bool,
@@ -233,6 +236,8 @@ impl Recorder {
             sampling_time_step,
             sampling_last_frame_start: 0.,
             opengl: None,
+            #[cfg(windows)]
+            imports: None,
             acquired_image: false,
             thread,
             sender: to_thread_sender,
@@ -284,14 +289,32 @@ impl Recorder {
             _ => unreachable!(),
         };
 
+        #[cfg(windows)]
+        let (memory, semaphore) = {
+            use std::os::windows::io::AsRawHandle;
+            (
+                external_handles.external_image_frame_memory.as_raw_handle(),
+                external_handles.external_semaphore.as_raw_handle(),
+            )
+        };
+        #[cfg(unix)]
+        let (memory, semaphore) = (
+            external_handles.external_image_frame_memory,
+            external_handles.external_semaphore,
+        );
+
         self.opengl = Some(opengl::init(
             marker,
             self.width,
             self.height,
             external_handles.size,
-            external_handles.external_image_frame_memory,
-            external_handles.external_semaphore,
+            memory,
+            semaphore,
         )?);
+        #[cfg(windows)]
+        {
+            self.imports = Some(external_handles);
+        }
 
         Ok(())
     }
@@ -506,6 +529,10 @@ impl Recorder {
 
     pub fn reset_opengl(&mut self) {
         self.opengl = None;
+        #[cfg(windows)]
+        {
+            self.imports = None;
+        }
     }
 
     pub fn width(&self) -> i32 {

@@ -1,12 +1,13 @@
-#[cfg(windows)]
-use std::os::windows::io::AsRawHandle;
 use std::ptr::null;
 
 use color_eyre::eyre::{self, eyre, WrapErr};
 
+#[cfg(unix)]
 use super::ExternalObject;
 use crate::gl;
 use crate::utils::MainThreadMarker;
+#[cfg(windows)]
+use std::os::windows::io::RawHandle as ExternalObject;
 
 pub struct OpenGl {
     marker: MainThreadMarker,
@@ -16,9 +17,6 @@ pub struct OpenGl {
     texture: u32,
     semaphore: u32,
     framebuffer: u32,
-    // Keep the exported handles alive through the last GL use on Windows.
-    #[cfg(windows)]
-    _imports: (ExternalObject, ExternalObject),
 }
 
 impl Drop for OpenGl {
@@ -193,7 +191,7 @@ pub unsafe fn init(
             memory_object,
             size,
             gl::HANDLE_TYPE_OPAQUE_WIN32_EXT,
-            external_image_frame_memory.as_raw_handle().cast(),
+            external_image_frame_memory,
         )
     )?;
 
@@ -238,7 +236,7 @@ pub unsafe fn init(
         gl.ImportSemaphoreWin32HandleEXT(
             semaphore,
             gl::HANDLE_TYPE_OPAQUE_WIN32_EXT,
-            external_semaphore.as_raw_handle().cast(),
+            external_semaphore,
         )
     )?;
 
@@ -253,8 +251,6 @@ pub unsafe fn init(
         texture,
         semaphore,
         framebuffer,
-        #[cfg(windows)]
-        _imports: (external_image_frame_memory, external_semaphore),
     })
 }
 
