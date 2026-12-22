@@ -35,6 +35,7 @@ impl Module for Campath {
             &BXT_CAMPATH_FORCE_LIVE,
             &BXT_CAMPATH_EXPORT_START,
             &BXT_CAMPATH_EXPORT_STOP,
+            &BXT_CAMPATH_EXPORT_DISCARD,
         ];
         COMMANDS
     }
@@ -104,6 +105,9 @@ enum State {
 }
 
 static STATE: MainThreadRefCell<State> = MainThreadRefCell::new(State::Idle);
+
+// A failed save must not resume collecting motion, even across a disconnect or a new demo.
+static UNSAVED: MainThreadRefCell<Option<Exporter>> = MainThreadRefCell::new(None);
 
 pub fn load(marker: MainThreadMarker) {
     if !Campath.is_enabled(marker) {
@@ -274,6 +278,11 @@ fn export_start_with_filename(marker: MainThreadMarker, filename: String) {
         return;
     }
 
+    if UNSAVED.borrow(marker).is_some() {
+        con_print(marker, "Unsaved camera path. Use bxt_campath_export_stop to retry or bxt_campath_export_discard to discard it.\n");
+        return;
+    }
+
     if !filename.ends_with(".cam") {
         con_print(marker, "Error: File name must end with \".cam\".\n");
         return;
@@ -337,32 +346,51 @@ static BXT_CAMPATH_EXPORT_STOP: Command = Command::new(
     handler!(
         "bxt_campath_export_stop
         
-Stops capturing player motion.",
+Stops capturing player motion. Repeat to retry a failed save.",
         export_stop as fn(_)
     ),
 );
+
+static BXT_CAMPATH_EXPORT_DISCARD: Command = Command::new(
+    b"bxt_campath_export_discard\0",
+    handler!(
+        "bxt_campath_export_discard
+
+Discard the unsaved camera path from a failed export.",
+        export_discard as fn(_)
+    ),
+);
+
+fn export_discard(marker: MainThreadMarker) {
+    if UNSAVED.borrow_mut(marker).take().is_some() {
+        con_print(marker, "Discarded unsaved camera path.\n");
+    }
+}
 
 fn export_stop(marker: MainThreadMarker) {
     if !Campath.is_enabled(marker) {
         return;
     }
 
-    let should_reset = if let State::Exporting(ref mut exporter) = *STATE.borrow_mut(marker) {
-        if let Err(err) = exporter.write() {
-            con_print(marker, &format!("Error writing camera path: {err}\n"));
+    let exporter = if matches!(*STATE.borrow(marker), State::Exporting(_)) {
+        let previous = std::mem::replace(&mut *STATE.borrow_mut(marker), State::Idle);
+        let State::Exporting(exporter) = previous else {
             return;
-        }
-        con_print(marker, "Stopped capturing player motion.\n");
-
-        // CL_PlayDemo_f has a CL_Disconnect call inside before reading the demo.
-        // Should check for this otherwise state will reset.
-        true
+        };
+        reset(marker);
+        exporter
+    } else if let Some(exporter) = UNSAVED.borrow_mut(marker).take() {
+        exporter
     } else {
-        false
+        return;
     };
 
-    if should_reset {
-        reset(marker);
+    match exporter.write() {
+        Ok(()) => con_print(marker, "Saved camera path.\n"),
+        Err(err) => {
+            *UNSAVED.borrow_mut(marker) = Some(exporter);
+            con_print(marker, &format!("Error writing camera path: {err}. Use bxt_campath_export_stop to retry or bxt_campath_export_discard to discard it.\n"));
+        }
     }
 }
 
@@ -373,7 +401,9 @@ pub fn on_cl_disconnect(marker: MainThreadMarker) {
         return;
     }
 
-    export_stop(marker);
+    if matches!(*STATE.borrow(marker), State::Exporting(_)) {
+        export_stop(marker);
+    }
 }
 
 pub fn update_time(marker: MainThreadMarker) {
