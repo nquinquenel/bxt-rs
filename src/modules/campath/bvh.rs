@@ -117,13 +117,19 @@ pub fn read_bvh(i: &str) -> IResult<&str, Bvh> {
                     )),
                 ),
             )),
-            |(header, campaths)| Bvh { header, campaths },
+            |(header, campaths)| {
+                // Older exporters can leave a stale count. Playback is bounded by the rows we read.
+                if header.frames != campaths.len() {
+                    warn!(
+                        "BVH declares {} frames but contains {} samples",
+                        header.frames,
+                        campaths.len()
+                    );
+                }
+                Bvh { header, campaths }
+            },
         ),
-        |b: &Bvh| {
-            b.header.frames == b.campaths.len()
-                && b.header.frametime.is_finite()
-                && b.header.frametime > 0.
-        },
+        |b: &Bvh| b.header.frametime.is_finite() && b.header.frametime > 0.,
     )(i)
 }
 
@@ -152,7 +158,12 @@ Frame Time: 0.041667
 
         let (_, bvh) = read_bvh(input).unwrap();
         assert_eq!(bvh.campaths.len(), 2);
-        assert!(read_bvh(&input.replace("Frames: 2", "Frames: 3")).is_err());
+        for count in ["1", "3"] {
+            let input = input.replace("Frames: 2", &format!("Frames: {count}"));
+            let (_, path) = read_bvh(&input).unwrap();
+            assert!(path.get_view(path.header.frametime).is_some());
+            assert!(path.get_view(2. * path.header.frametime).is_none());
+        }
         assert!(read_bvh(&input.replace("0.041667", "0")).is_err());
     }
 
