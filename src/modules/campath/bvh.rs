@@ -23,39 +23,19 @@ pub struct Bvh {
 }
 
 impl Bvh {
-    fn find_next_entry(&self, time: f64) -> usize {
-        if time <= 0. {
-            return 1;
-        }
-
-        let entry = (time / self.header.frametime).floor() as usize;
-
-        if entry >= self.header.frames {
-            return self.header.frames;
-        }
-
-        entry
-    }
-
     pub fn get_view(&self, time: f64) -> Option<ViewInfo> {
-        let next_campath_index = self.find_next_entry(time);
-
-        if next_campath_index == self.campaths.len() {
+        let dt = self.header.frametime;
+        if !time.is_finite() || !dt.is_finite() || dt <= 0. {
             return None;
         }
-
-        let next_campath_index = {
-            if next_campath_index == 0 {
-                1
-            } else {
-                next_campath_index
-            }
+        let position = time.max(0.) / dt;
+        let index = position.floor() as usize;
+        let curr_entry = *self.campaths.get(index)?;
+        let Some(next_entry) = self.campaths.get(index + 1) else {
+            // Display the final sample for its full frame.
+            return Some(curr_entry);
         };
-
-        let curr_entry = self.campaths[next_campath_index - 1];
-        let next_entry = self.campaths[next_campath_index];
-        let target =
-            (time - next_campath_index as f64 * self.header.frametime) / (self.header.frametime);
+        let target = position.fract();
 
         let new_vieworg = curr_entry.vieworg.lerp(next_entry.vieworg, target as f32);
 
@@ -124,19 +104,26 @@ fn cam(i: &str) -> IResult<&str, ViewInfo> {
 }
 
 pub fn read_bvh(i: &str) -> IResult<&str, Bvh> {
-    map(
-        tuple((
-            header,
-            preceded(
-                newline,
-                all_consuming(delimited(
-                    opt(multispace0),
-                    separated_list0(newline, cam),
-                    opt(multispace0),
-                )),
-            ),
-        )),
-        |(header, campaths)| Bvh { header, campaths },
+    nom::combinator::verify(
+        map(
+            tuple((
+                header,
+                preceded(
+                    newline,
+                    all_consuming(delimited(
+                        opt(multispace0),
+                        separated_list0(newline, cam),
+                        opt(multispace0),
+                    )),
+                ),
+            )),
+            |(header, campaths)| Bvh { header, campaths },
+        ),
+        |b: &Bvh| {
+            b.header.frames == b.campaths.len()
+                && b.header.frametime.is_finite()
+                && b.header.frametime > 0.
+        },
     )(i)
 }
 
@@ -158,17 +145,41 @@ ROOT MdtCam
 	}
 }
 MOTION
-Frames: 1152
+Frames: 2
 Frame Time: 0.041667
 -2796.320343 -1898.937416 -2443.945312 -0.000002 5.559472 -116.619866
 -3161.070251 3701.062393 1584.867191 0.000000 -15.507801 7.794800";
 
-        let res = read_bvh(input);
-        if let Ok(mdt) = res {
-            assert!(mdt.0.is_empty());
-            assert_eq!(mdt.1.header.frames, 1152);
-            assert_eq!(mdt.1.header.frametime, 0.041667);
-            assert_eq!(mdt.1.campaths.len(), 2);
+        let (_, bvh) = read_bvh(input).unwrap();
+        assert_eq!(bvh.campaths.len(), 2);
+        assert!(read_bvh(&input.replace("Frames: 2", "Frames: 3")).is_err());
+        assert!(read_bvh(&input.replace("0.041667", "0")).is_err());
+    }
+
+    #[test]
+    fn exact_and_fractional_frames() {
+        let bvh = Bvh {
+            header: BvhHeader {
+                frames: 3,
+                frametime: 1.,
+            },
+            campaths: [0., 10., 20.]
+                .map(|x| ViewInfo {
+                    vieworg: glam::Vec3::splat(x),
+                    viewangles: glam::Vec3::ZERO,
+                })
+                .into(),
+        };
+        for (t, x) in [
+            (-1., 0.),
+            (0., 0.),
+            (0.5, 5.),
+            (1., 10.),
+            (1.5, 15.),
+            (2., 20.),
+        ] {
+            assert_eq!(bvh.get_view(t).unwrap().vieworg.x, x);
         }
+        assert!(bvh.get_view(3.).is_none());
     }
 }
