@@ -12,6 +12,39 @@ use super::muxer::Muxer;
 use super::opengl::Uuids;
 use super::ExternalObject;
 
+// Until Vulkan is constructed there is no owner to release the raw handles on
+// early return. Each cleanup only captures Copy handles from the current device.
+type Cleanup = Box<dyn FnOnce(&ash::Device)>;
+
+struct Initializing<'a> {
+    device: &'a ash::Device,
+    actions: Vec<Cleanup>,
+}
+
+impl Initializing<'_> {
+    fn defer(&mut self, action: impl FnOnce(&ash::Device) + 'static) {
+        self.actions.push(Box::new(action));
+    }
+
+    fn commit(mut self) {
+        self.actions.clear();
+    }
+}
+
+impl Drop for Initializing<'_> {
+    fn drop(&mut self) {
+        if self.actions.is_empty() {
+            return;
+        }
+        unsafe {
+            let _ = self.device.device_wait_idle();
+        }
+        for action in self.actions.drain(..).rev() {
+            action(self.device);
+        }
+    }
+}
+
 pub struct Vulkan {
     width: u32,
     height: u32,
@@ -833,12 +866,18 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
         .enabled_extension_names(&extension_names)
         .push_next(&mut physical_device_8_bit_storage_features);
     let device = unsafe { instance.create_device(physical_device, &create_info, None)? };
+    let mut init = Initializing {
+        device: &device,
+        actions: Vec::new(),
+    };
+    init.defer(|device| unsafe { device.destroy_device(None) });
 
     // Command pool.
     let create_info = vk::CommandPoolCreateInfo::builder()
         .queue_family_index(queue_family_index)
         .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
     let command_pool = unsafe { device.create_command_pool(&create_info, None)? };
+    init.defer(move |device| unsafe { device.destroy_command_pool(command_pool, None) });
 
     // Command buffer.
     let create_info = vk::CommandBufferAllocateInfo::builder()
@@ -884,6 +923,7 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
         .sharing_mode(vk::SharingMode::EXCLUSIVE)
         .push_next(&mut external_memory_image_create_info);
     let image_frame = unsafe { device.create_image(&create_info, None)? };
+    init.defer(move |device| unsafe { device.destroy_image(image_frame, None) });
 
     let image_frame_memory_requirements =
         unsafe { device.get_image_memory_requirements(image_frame) };
@@ -907,6 +947,7 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
         .push_next(&mut export_memory_allocate_info)
         .push_next(&mut memory_dedicated_allocate_info);
     let image_frame_memory = unsafe { device.allocate_memory(&create_info, None)? };
+    init.defer(move |device| unsafe { device.free_memory(image_frame_memory, None) });
     unsafe { device.bind_image_memory(image_frame, image_frame_memory, 0)? };
 
     // External memory.
@@ -935,6 +976,7 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
         ..Default::default()
     };
     let image_acquired = unsafe { device.create_image(&create_info, None)? };
+    init.defer(move |device| unsafe { device.destroy_image(image_acquired, None) });
 
     let image_acquired_memory_requirements =
         unsafe { device.get_image_memory_requirements(image_acquired) };
@@ -948,6 +990,7 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
         .allocation_size(image_acquired_memory_requirements.size)
         .memory_type_index(image_acquired_memory_type_index);
     let image_acquired_memory = unsafe { device.allocate_memory(&create_info, None)? };
+    init.defer(move |device| unsafe { device.free_memory(image_acquired_memory, None) });
     unsafe { device.bind_image_memory(image_acquired, image_acquired_memory, 0)? };
 
     // Sampler for the image for the acquired frame buffer.
@@ -957,6 +1000,7 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
         .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
         .unnormalized_coordinates(true);
     let sampler_acquired = unsafe { device.create_sampler(&create_info, None)? };
+    init.defer(move |device| unsafe { device.destroy_sampler(sampler_acquired, None) });
 
     // Image view for the image for the acquired frame buffer.
     let create_info = vk::ImageViewCreateInfo::builder()
@@ -971,6 +1015,7 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
             layer_count: 1,
         });
     let image_view_acquired = unsafe { device.create_image_view(&create_info, None)? };
+    init.defer(move |device| unsafe { device.destroy_image_view(image_view_acquired, None) });
 
     // Image for the sampling buffer.
     let create_info = vk::ImageCreateInfo {
@@ -992,6 +1037,7 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
         ..Default::default()
     };
     let image_sample = unsafe { device.create_image(&create_info, None)? };
+    init.defer(move |device| unsafe { device.destroy_image(image_sample, None) });
 
     let image_sample_memory_requirements =
         unsafe { device.get_image_memory_requirements(image_sample) };
@@ -1005,6 +1051,7 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
         .allocation_size(image_sample_memory_requirements.size)
         .memory_type_index(image_sample_memory_type_index);
     let image_sample_memory = unsafe { device.allocate_memory(&create_info, None)? };
+    init.defer(move |device| unsafe { device.free_memory(image_sample_memory, None) });
     unsafe { device.bind_image_memory(image_sample, image_sample_memory, 0)? };
 
     // Sampler for the image for the sampling buffer.
@@ -1014,6 +1061,7 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
         .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
         .unnormalized_coordinates(true);
     let sampler_sample = unsafe { device.create_sampler(&create_info, None)? };
+    init.defer(move |device| unsafe { device.destroy_sampler(sampler_sample, None) });
 
     // Image view for the image for the sampling buffer.
     let create_info = vk::ImageViewCreateInfo::builder()
@@ -1028,6 +1076,7 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
             layer_count: 1,
         });
     let image_view_sample = unsafe { device.create_image_view(&create_info, None)? };
+    init.defer(move |device| unsafe { device.destroy_image_view(image_view_sample, None) });
 
     // Semaphore.
     #[cfg(unix)]
@@ -1039,6 +1088,7 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
     let create_info =
         vk::SemaphoreCreateInfo::builder().push_next(&mut export_semaphore_create_info);
     let semaphore = unsafe { device.create_semaphore(&create_info, None)? };
+    init.defer(move |device| unsafe { device.destroy_semaphore(semaphore, None) });
 
     // Export semaphore.
     #[cfg(unix)]
@@ -1053,6 +1103,9 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
         .usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC)
         .sharing_mode(vk::SharingMode::EXCLUSIVE);
     let buffer_color_conversion_output = unsafe { device.create_buffer(&create_info, None)? };
+    init.defer(move |device| unsafe {
+        device.destroy_buffer(buffer_color_conversion_output, None)
+    });
 
     let buffer_color_conversion_output_memory_requirements =
         unsafe { device.get_buffer_memory_requirements(buffer_color_conversion_output) };
@@ -1067,6 +1120,9 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
         .memory_type_index(buffer_color_conversion_output_memory_type_index);
     let buffer_color_conversion_output_memory =
         unsafe { device.allocate_memory(&create_info, None)? };
+    init.defer(move |device| unsafe {
+        device.free_memory(buffer_color_conversion_output_memory, None)
+    });
     unsafe {
         device.bind_buffer_memory(
             buffer_color_conversion_output,
@@ -1081,6 +1137,7 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
         .usage(vk::BufferUsageFlags::TRANSFER_DST)
         .sharing_mode(vk::SharingMode::EXCLUSIVE);
     let buffer = unsafe { device.create_buffer(&create_info, None)? };
+    init.defer(move |device| unsafe { device.destroy_buffer(buffer, None) });
 
     let buffer_memory_requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
     let buffer_memory_type_index = find_memorytype_index(
@@ -1093,6 +1150,7 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
         .allocation_size(buffer_memory_requirements.size)
         .memory_type_index(buffer_memory_type_index);
     let buffer_memory = unsafe { device.allocate_memory(&create_info, None)? };
+    init.defer(move |device| unsafe { device.free_memory(buffer_memory, None) });
     unsafe { device.bind_buffer_memory(buffer, buffer_memory, 0)? };
 
     // Descriptor set layout for the color conversion shader.
@@ -1113,6 +1171,9 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
     let create_info = vk::DescriptorSetLayoutCreateInfo::builder().bindings(&bindings);
     let descriptor_set_layout_color_conversion =
         unsafe { device.create_descriptor_set_layout(&create_info, None)? };
+    init.defer(move |device| unsafe {
+        device.destroy_descriptor_set_layout(descriptor_set_layout_color_conversion, None)
+    });
 
     // Descriptor set layout for the accumulation shader.
     let bindings = [
@@ -1132,6 +1193,9 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
     let create_info = vk::DescriptorSetLayoutCreateInfo::builder().bindings(&bindings);
     let descriptor_set_layout_accumulate =
         unsafe { device.create_descriptor_set_layout(&create_info, None)? };
+    init.defer(move |device| unsafe {
+        device.destroy_descriptor_set_layout(descriptor_set_layout_accumulate, None)
+    });
 
     // Descriptor pool.
     let create_info = vk::DescriptorPoolCreateInfo::builder()
@@ -1151,6 +1215,7 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
             },
         ]);
     let descriptor_pool = unsafe { device.create_descriptor_pool(&create_info, None)? };
+    init.defer(move |device| unsafe { device.destroy_descriptor_pool(descriptor_pool, None) });
 
     // Descriptor set.
     let set_layouts = [
@@ -1225,12 +1290,18 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
     let create_info = vk::ShaderModuleCreateInfo::builder().code(&shader_code);
     let shader_module_color_conversion =
         unsafe { device.create_shader_module(&create_info, None)? };
+    init.defer(move |device| unsafe {
+        device.destroy_shader_module(shader_module_color_conversion, None)
+    });
 
     // Pipeline (color conversion).
     let set_layouts = [descriptor_set_layout_color_conversion];
     let create_info = vk::PipelineLayoutCreateInfo::builder().set_layouts(&set_layouts);
     let pipeline_layout_color_conversion =
         unsafe { device.create_pipeline_layout(&create_info, None)? };
+    init.defer(move |device| unsafe {
+        device.destroy_pipeline_layout(pipeline_layout_color_conversion, None)
+    });
 
     let name = b"main\0";
     let name = unsafe { CStr::from_ptr(name.as_ptr().cast()) };
@@ -1246,6 +1317,7 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
             .create_compute_pipelines(vk::PipelineCache::null(), &[*create_info], None)
             .map_err(|(_, err)| err)?[0]
     };
+    init.defer(move |device| unsafe { device.destroy_pipeline(pipeline_color_conversion, None) });
 
     // Shader (accumulate).
     let shader_code = include_bytes!("accumulate.spv");
@@ -1253,6 +1325,9 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
 
     let create_info = vk::ShaderModuleCreateInfo::builder().code(&shader_code);
     let shader_module_accumulate = unsafe { device.create_shader_module(&create_info, None)? };
+    init.defer(move |device| unsafe {
+        device.destroy_shader_module(shader_module_accumulate, None)
+    });
 
     // Pipeline (accumulate).
     let set_layouts = [descriptor_set_layout_accumulate];
@@ -1265,6 +1340,9 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
         .set_layouts(&set_layouts)
         .push_constant_ranges(&push_constant_ranges);
     let pipeline_layout_accumulate = unsafe { device.create_pipeline_layout(&create_info, None)? };
+    init.defer(move |device| unsafe {
+        device.destroy_pipeline_layout(pipeline_layout_accumulate, None)
+    });
 
     let name = b"main\0";
     let name = unsafe { CStr::from_ptr(name.as_ptr().cast()) };
@@ -1280,6 +1358,7 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
             .create_compute_pipelines(vk::PipelineCache::null(), &[*create_info], None)
             .map_err(|(_, err)| err)?[0]
     };
+    init.defer(move |device| unsafe { device.destroy_pipeline(pipeline_accumulate, None) });
 
     // Release image for the OpenGL frame and signal semaphore.
     let begin_info =
@@ -1402,6 +1481,7 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
 
     let create_info = vk::FenceCreateInfo::default();
     let fence_acquire = unsafe { device.create_fence(&create_info, None)? };
+    init.defer(move |device| unsafe { device.destroy_fence(fence_acquire, None) });
 
     let command_buffers = [command_buffer_acquire];
     let semaphores = [semaphore];
@@ -1418,7 +1498,9 @@ pub fn init(width: u32, height: u32, uuids: &Uuids, is_sampling: bool) -> eyre::
 
     let create_info = vk::FenceCreateInfo::builder().flags(vk::FenceCreateFlags::SIGNALED);
     let fence_accumulate = unsafe { device.create_fence(&create_info, None)? };
+    init.defer(move |device| unsafe { device.destroy_fence(fence_accumulate, None) });
 
+    init.commit();
     Ok(Vulkan {
         width,
         height,
