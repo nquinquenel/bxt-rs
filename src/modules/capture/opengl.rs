@@ -2,9 +2,12 @@ use std::ptr::null;
 
 use color_eyre::eyre::{self, eyre, WrapErr};
 
+#[cfg(unix)]
 use super::ExternalObject;
 use crate::gl;
 use crate::utils::MainThreadMarker;
+#[cfg(windows)]
+use std::os::windows::io::RawHandle as ExternalObject;
 
 pub struct OpenGl {
     marker: MainThreadMarker,

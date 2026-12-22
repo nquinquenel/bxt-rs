@@ -69,9 +69,8 @@ pub struct ExternalHandles {
     pub size: u64,
 }
 
-// Yes, these handles can be sent across threads.
 #[cfg(windows)]
-unsafe impl Send for ExternalHandles {}
+use std::os::windows::io::FromRawHandle;
 
 impl Drop for Vulkan {
     fn drop(&mut self) {
@@ -151,7 +150,8 @@ impl Vulkan {
             self.external_memory_win32
                 .get_memory_win32_handle(&create_info)?
         };
-        Ok(memory_handle)
+        // OPAQUE_WIN32 exports an owned NT handle.
+        Ok(unsafe { ExternalObject::from_raw_handle(memory_handle.cast()) })
     }
 
     pub fn image_frame_memory_size(&self) -> u64 {
@@ -188,7 +188,8 @@ impl Vulkan {
             self.external_semaphore_win32
                 .get_semaphore_win32_handle(&create_info)?
         };
-        Ok(semaphore_handle)
+        // OpenGL does not take ownership of Win32 handles.
+        Ok(unsafe { ExternalObject::from_raw_handle(semaphore_handle.cast()) })
     }
 
     #[instrument(skip_all)]
