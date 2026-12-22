@@ -98,6 +98,7 @@ fn packet<W: Write>(mut writer: W, startcode: u64, data: &[u8]) -> Result<(), io
 impl Muxer {
     #[instrument(name = "Muxer::new")]
     pub fn new(
+        audio_rate: u64,
         width: u64,
         height: u64,
         fps: u64,
@@ -169,7 +170,7 @@ impl Muxer {
         v(&mut buf, 1)?; // time_base_num
         v(&mut buf, fps)?; // time_base_denom
         v(&mut buf, 1)?; // time_base_num
-        v(&mut buf, 22050)?; // time_base_denom
+        v(&mut buf, audio_rate)?; // time_base_denom
 
         for _ in 0..255 {
             // Not 256 because 'N' is skipped.
@@ -214,7 +215,7 @@ impl Muxer {
         v(&mut buf, 1)?; // stream_flags = FLAG_FIXED_FPS
         vb(&mut buf, &[])?; // codec_specific_data
 
-        v(&mut buf, 22050)?; // samplerate_num
+        v(&mut buf, audio_rate)?; // samplerate_num
         v(&mut buf, 1)?; // samplerate_denom
         v(&mut buf, 2)?; // channel_count
 

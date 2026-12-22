@@ -290,6 +290,15 @@ pub fn cap_stop(marker: MainThreadMarker) {
     capture_video_per_demo::stop(marker);
 }
 
+// S_TransferStereo16 emits two stereo pairs per painted tick. Without a mixer
+// the recorder synthesizes silence directly at 22050 Hz.
+unsafe fn mixer_rate(marker: MainThreadMarker) -> Option<i32> {
+    (*engine::shm.get(marker))
+        .as_ref()
+        .map_or(Some(22050), |shm| shm.speed.checked_mul(2))
+        .filter(|&rate| rate > 0)
+}
+
 pub unsafe fn capture_frame(marker: MainThreadMarker) {
     if !Capture.is_enabled(marker) {
         return;
@@ -347,7 +356,16 @@ pub unsafe fn capture_frame(marker: MainThreadMarker) {
             .max(fps as f32)
             .into();
 
+        let Some(audio_rate) = mixer_rate(marker) else {
+            con_print(
+                marker,
+                "Cannot start recording with an invalid mixer rate.\n",
+            );
+            *state = State::Idle;
+            return;
+        };
         match Recorder::init(
+            audio_rate,
             width,
             height,
             fps,
@@ -377,6 +395,19 @@ pub unsafe fn capture_frame(marker: MainThreadMarker) {
         State::Recording(ref mut recorder) => recorder,
         _ => unreachable!(),
     };
+
+    // A NUT stream has a fixed time base. Do not mix samples from different clocks.
+    if mixer_rate(marker) != Some(recorder.audio_rate()) {
+        con_print(marker, "Audio mixer rate changed, recording aborted.\n");
+        let previous = mem::replace(&mut *state, State::Idle);
+        drop(state);
+        if let State::Recording(recorder) = previous {
+            let _ = recorder.finish();
+        }
+        capture_video_per_demo::stop(marker);
+        con_print(marker, "Recording stopped.\n");
+        return;
+    }
 
     // Now that we have the duration of the last frame, record it.
     if let Err(err) = recorder.record_last_frame() {
