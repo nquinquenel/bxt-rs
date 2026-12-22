@@ -310,8 +310,32 @@ impl Muxer {
 
     /// Waits for the child process to exit and returns its output.
     #[instrument(name = "Muxer::close", skip_all)]
-    pub fn close(self) -> String {
-        let output = self.child.wait_with_output().unwrap();
-        String::from_utf8_lossy(&output.stderr).into_owned()
+    pub fn close(self) -> io::Result<String> {
+        let frames = self.video_pts;
+        let samples = self.audio_pts;
+        let output = self.child.wait_with_output()?;
+        let diagnostics = String::from_utf8_lossy(&output.stderr);
+        check_output(output.status.success(), frames, samples)
+            .map_err(|why| io::Error::other(format!("{why} ({}) {diagnostics}", output.status)))?;
+        Ok(format!(
+            "Recording finalized ({frames} frames, {samples} stereo samples).\n{diagnostics}"
+        ))
     }
+}
+
+fn check_output(success: bool, frames: u64, _samples: u64) -> Result<(), &'static str> {
+    if !success {
+        return Err("FFmpeg failed");
+    }
+    if frames == 0 {
+        return Err("No video frames written");
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_trailer_and_empty_recording_are_errors() {
+    assert!(check_output(false, 60, 22050).is_err());
+    assert!(check_output(true, 0, 0).is_err());
+    assert!(check_output(true, 60, 22050).is_ok());
 }

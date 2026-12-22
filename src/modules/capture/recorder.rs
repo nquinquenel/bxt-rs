@@ -61,7 +61,7 @@ pub struct Recorder {
     thread_error: Option<eyre::Report>,
 
     /// FFmpeg output from the thread if it sent one.
-    ffmpeg_output: Option<String>,
+    ffmpeg_output: Option<std::io::Result<String>>,
 
     /// How we're capturing the frames.
     capture_type: CaptureType,
@@ -90,7 +90,7 @@ enum ThreadToMain {
     ExternalHandles(ExternalHandles),
     AcquiredImage,
     PixelBuffer(Box<[u8]>),
-    FfmpegOutput(String),
+    FfmpegOutput(std::io::Result<String>),
 }
 
 impl Recorder {
@@ -482,7 +482,7 @@ impl Recorder {
     }
 
     #[instrument(name = "Recorder::finish", skip_all)]
-    pub fn finish(mut self) -> Option<String> {
+    pub fn finish(mut self) -> eyre::Result<String> {
         self.send_to_thread(MainToThread::Finish);
 
         while let Ok(message) = self.receiver.recv() {
@@ -495,13 +495,20 @@ impl Recorder {
             }
         }
 
-        self.thread.join().unwrap();
-
+        self.thread
+            .join()
+            .map_err(|_| eyre!("recording worker panicked"))?;
+        let result = self
+            .ffmpeg_output
+            .take()
+            .ok_or_else(|| eyre!("missing encoder result"))?;
         if let Some(err) = self.thread_error {
-            error!("recording thread error: {:?}", err);
+            if let Err(encoder) = result {
+                return Err(err.wrap_err(encoder));
+            }
+            return Err(err);
         }
-
-        self.ffmpeg_output.take()
+        Ok(result?)
     }
 
     pub fn reset_opengl(&mut self) {
