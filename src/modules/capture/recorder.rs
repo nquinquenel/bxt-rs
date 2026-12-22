@@ -576,6 +576,9 @@ fn process_message(
 ) -> eyre::Result<bool> {
     match message {
         MainToThread::Finish => {
+            if let Some(vulkan) = vulkan {
+                unsafe { vulkan.flush_readback(muxer)? };
+            }
             return Ok(true);
         }
         MainToThread::GiveExternalHandles => {
@@ -631,7 +634,11 @@ fn process_message(
         MainToThread::Audio(samples) => {
             let _span = info_span!("audio").entered();
 
-            muxer.write_audio_frame(&samples)?;
+            if let Some(vulkan) = vulkan {
+                vulkan.write_audio(muxer, samples)?;
+            } else {
+                muxer.write_audio_frame(&samples)?;
+            }
         }
     }
 
